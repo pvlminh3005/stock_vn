@@ -2,6 +2,8 @@ import { formatStockPrice, formatCompactNumber } from '../utils.js?v=4.0';
 import {
   TPLUS_SUPERTREND_PERIOD,
   TPLUS_SUPERTREND_MULTIPLIER,
+  MIDTERM_SUPERTREND_PERIOD,
+  MIDTERM_SUPERTREND_MULTIPLIER,
   ADX_PERIOD,
   ADX_SIDEWAY_THRESHOLD
 } from '../constants/indicators.js?v=4.0';
@@ -24,6 +26,7 @@ let isSuperTrendEnabled = true;
 let cachedCandles = [];
 let cachedResolution = '1D';
 let isSuperTrendToggleAttached = false;
+let isStHudToggleAttached = false;
 
 /**
  * Helper: Vẽ hình chữ nhật bo góc trên Canvas 2D
@@ -882,6 +885,22 @@ export function initChart() {
     });
     isSuperTrendToggleAttached = true;
   }
+
+  // SuperTrend Stats HUD Trade List Toggle
+  const hudToggleBtn = document.getElementById("btnToggleStTradeLog");
+  if (hudToggleBtn && !isStHudToggleAttached) {
+    hudToggleBtn.addEventListener("click", () => {
+      const panel = document.getElementById("stHudTradeListPanel");
+      const chevron = document.getElementById("stHudChevron");
+      if (!panel) return;
+      const isHidden = panel.classList.contains("hidden");
+      panel.classList.toggle("hidden", !isHidden);
+      if (chevron) {
+        chevron.style.transform = isHidden ? "rotate(180deg)" : "rotate(0deg)";
+      }
+    });
+    isStHudToggleAttached = true;
+  }
 }
 
 /**
@@ -969,7 +988,7 @@ export function calculateADXSeries(candles, period = 14) {
  */
 export function calculateSuperTrend(candles, period = TPLUS_SUPERTREND_PERIOD, multiplier = TPLUS_SUPERTREND_MULTIPLIER, resolution = '1D') {
   if (!candles || candles.length === 0) {
-    return { standardCandles: [], cloudData: [], markers: [], currentSignal: null, volColors: [], summary: null };
+    return { standardCandles: [], cloudData: [], signals: [], markers: [], currentSignal: null, volColors: [], summary: null, tradeStats: null };
   }
 
   const n = candles.length;
@@ -1036,6 +1055,67 @@ export function calculateSuperTrend(candles, period = TPLUS_SUPERTREND_PERIOD, m
   let hasLockedProfitExit = false;
   let cycleProfitPct = 0;
 
+  // Thống kê vòng đời cả 2 chiều: Dải XANH (Mua -> Thoát) & Dải HỒNG (Bán/Tránh lỗ -> Lật Xanh lại)
+  const VN_ROUNDTRIP_FEE_PCT = 0.4;
+  const trades = [];
+  let activeTrade = null;      // Lệnh XANH đang mở
+  let activePinkWave = null;   // Lệnh HỒNG đang mở (đo hiệu quả né lỗ vs bán hớ)
+  let skippedSidewayCount = 0;
+  let probeCount = 0;
+  let belowLowerStreak = 0;
+
+  const finalizeActiveTrade = (exitIdx, exitDate, exitPrice, exitReason) => {
+    if (!activeTrade || !activeTrade.entryPrice || activeTrade.entryPrice <= 0) {
+      activeTrade = null;
+      return;
+    }
+    const restPct = ((exitPrice - activeTrade.entryPrice) / activeTrade.entryPrice) * 100;
+    const grossPct = activeTrade.tp1Hit
+      ? (0.5 * activeTrade.tp1Pct + 0.5 * restPct)
+      : restPct;
+    const netPct = grossPct - VN_ROUNDTRIP_FEE_PCT;
+    trades.push({
+      side: 'GREEN',
+      entryDate: activeTrade.entryDate,
+      entryPrice: activeTrade.entryPrice,
+      exitDate,
+      exitPrice,
+      exitReason,
+      tp1Hit: activeTrade.tp1Hit,
+      netPct,
+      isWin: netPct > 0,
+      holdingBars: Math.max(1, exitIdx - activeTrade.entryIdx)
+    });
+    activeTrade = null;
+  };
+
+  const finalizeActivePink = (exitIdx, exitDate, nextBuyPrice) => {
+    if (!activePinkWave || !activePinkWave.entryPrice || activePinkWave.entryPrice <= 0) {
+      activePinkWave = null;
+      return;
+    }
+    // Tránh lỗ (%) = (Giá báo HỒNG - Giá lật XANH lại) / Giá báo HỒNG
+    // Dương (> 0%): Bán chuẩn, tránh được nhịp giảm / mua lại thấp hơn -> ĐÚNG
+    // Âm (<= 0%): Bán hớ / rũ đáy, phải mua đuổi giá cao hơn -> SAI
+    const avoidedPct = ((activePinkWave.entryPrice - nextBuyPrice) / activePinkWave.entryPrice) * 100;
+    const maxDropPct = activePinkWave.minLow > 0
+      ? ((activePinkWave.entryPrice - activePinkWave.minLow) / activePinkWave.entryPrice) * 100
+      : 0;
+    trades.push({
+      side: 'PINK',
+      entryDate: activePinkWave.entryDate,
+      entryPrice: activePinkWave.entryPrice,
+      exitDate,
+      exitPrice: nextBuyPrice,
+      exitReason: avoidedPct > 0 ? 'TRÁNH LỖ' : 'BÁN HỚ',
+      maxDropPct,
+      netPct: avoidedPct,
+      isWin: avoidedPct > 0,
+      holdingBars: Math.max(1, exitIdx - activePinkWave.entryIdx)
+    });
+    activePinkWave = null;
+  };
+
   for (let i = 0; i < n; i++) {
     const c = candles[i];
     const hl2 = (c.high + c.low) / 2;
@@ -1048,6 +1128,7 @@ export function calculateSuperTrend(candles, period = TPLUS_SUPERTREND_PERIOD, m
       trend[i] = c.close >= c.open ? 1 : -1;
       lastFlipPrice = c.close;
       lastFlipDate = c.time;
+      belowLowerStreak = 0;
       if (trend[i] === 1) {
         lastBuyPrice = c.close;
         lastBuyIdx = 0;
@@ -1056,12 +1137,32 @@ export function calculateSuperTrend(candles, period = TPLUS_SUPERTREND_PERIOD, m
       if (trend[i - 1] === 1) {
         finalUpper[i] = upperBand[i];
         finalLower[i] = lowerBand[i] > finalLower[i - 1] ? lowerBand[i] : finalLower[i - 1];
-        trend[i] = c.close < finalLower[i] ? -1 : 1;
+        if (c.close < finalLower[i]) {
+          belowLowerStreak++;
+          // Bộ lọc chống rũ hàng 1 phiên (Anti-Shakeout T+):
+          // Chỉ lật HỒNG khi đóng cửa dưới dải hỗ trợ 2 phiên liên tiếp HOẶC nến đỏ thủng sâu dứt khoát > 1.2 ATR
+          const isDecisiveBreakdown = (c.close < c.open) && (c.close < (finalLower[i] - 1.2 * atr[i]));
+          if (belowLowerStreak >= 2 || isDecisiveBreakdown) {
+            trend[i] = -1;
+            belowLowerStreak = 0;
+          } else {
+            trend[i] = 1;
+          }
+        } else {
+          belowLowerStreak = 0;
+          trend[i] = 1;
+        }
       } else {
+        belowLowerStreak = 0;
         finalUpper[i] = upperBand[i] < finalUpper[i - 1] ? upperBand[i] : finalUpper[i - 1];
         finalLower[i] = lowerBand[i];
         const isConfirmed = ma20Arr[i] > 0 ? (c.close >= ma20Arr[i]) : true;
         trend[i] = (c.close > finalUpper[i] && isConfirmed) ? 1 : -1;
+      }
+
+      // Cập nhật đáy thấp nhất trong dải HỒNG đang theo dõi
+      if (activePinkWave && trend[i] === -1) {
+        activePinkWave.minLow = Math.min(activePinkWave.minLow, c.low);
       }
 
       if (trend[i] !== trend[i - 1]) {
@@ -1069,6 +1170,11 @@ export function calculateSuperTrend(candles, period = TPLUS_SUPERTREND_PERIOD, m
         lastFlipDate = c.time;
 
         if (trend[i] === 1) {
+          // Đóng chu kỳ HỒNG trước đó (nếu có) để chấm Đúng/Sai cho lệnh HỒNG
+          if (activePinkWave) {
+            finalizeActivePink(i, c.time, c.close);
+          }
+
           // Lật XANH (BULLISH): Đã vượt cản mây VÀ được xác nhận đóng cửa trên MA20
           const triggerPrice = (finalUpper[i - 1] > 0 && finalUpper[i - 1] <= c.high) ? finalUpper[i - 1] : c.close;
           lastFlipPrice = triggerPrice;
@@ -1081,6 +1187,8 @@ export function calculateSuperTrend(candles, period = TPLUS_SUPERTREND_PERIOD, m
           // Bộ lọc ADX để tránh bẫy thị trường đi ngang (Sideway Trap):
           const isSideway = adxSeries[i] < ADX_SIDEWAY_THRESHOLD;
           if (isSideway) {
+            skippedSidewayCount++;
+            activeTrade = null;
             signals.push({
               time: c.time,
               type: 'WAIT_SIDEWAY',
@@ -1098,6 +1206,15 @@ export function calculateSuperTrend(candles, period = TPLUS_SUPERTREND_PERIOD, m
               size: 2
             });
           } else {
+            activeTrade = {
+              entryDate: c.time,
+              entryIdx: i,
+              entryPrice: c.close,
+              triggerPrice,
+              tp1Hit: false,
+              tp1Price: 0,
+              tp1Pct: 0
+            };
             const buyLabel = 'XANH: ' + formatStockPrice(triggerPrice);
             signals.push({
               time: c.time,
@@ -1124,6 +1241,19 @@ export function calculateSuperTrend(candles, period = TPLUS_SUPERTREND_PERIOD, m
           const isProfitableExit = tpStage >= 1 || (lastBuyPrice > 0 && brokenSupport >= lastBuyPrice);
           const wasSidewayBuy = lastBuyIdx >= 0 && adxSeries[lastBuyIdx] < ADX_SIDEWAY_THRESHOLD;
 
+          if (activeTrade) {
+            finalizeActiveTrade(i, c.time, c.close, activeTrade.tp1Hit ? 'TP1 + HỒNG' : 'HỒNG');
+          }
+
+          // Mở theo dõi chu kỳ HỒNG để đánh giá xem báo bán có giúp tránh lỗ hay bị bán hớ
+          activePinkWave = {
+            entryDate: c.time,
+            entryIdx: i,
+            entryPrice: c.close,
+            triggerPrice: brokenSupport,
+            minLow: c.low
+          };
+
           const kcPrice = Math.round(finalUpper[i]);
           const exitText = 'HỒNG: ' + formatStockPrice(brokenSupport);
 
@@ -1148,6 +1278,7 @@ export function calculateSuperTrend(candles, period = TPLUS_SUPERTREND_PERIOD, m
         }
       } else if (trend[i] === -1 && c.close > finalUpper[i] && candles[i - 1].close <= finalUpper[i - 1]) {
         // Vượt mốc cản trên (Mốc XX) nhưng dưới MA20: Bẫy hồi kỹ thuật / Thăm dò tỷ trọng nhỏ trong dải mây Hồng
+        probeCount++;
         const probeTriggerPrice = (finalUpper[i - 1] > 0 && finalUpper[i - 1] <= c.high) ? finalUpper[i - 1] : c.close;
         const probeLabel = '⚡ THĂM DÒ: ' + formatStockPrice(probeTriggerPrice);
         signals.push({
@@ -1178,6 +1309,12 @@ export function calculateSuperTrend(candles, period = TPLUS_SUPERTREND_PERIOD, m
           if (gainPct >= 5.0 && isReversalCandle) {
             tpStage = 1;
             runningTrailingStop = Math.max(runningTrailingStop, breakEvenPrice, finalLower[i]);
+            if (activeTrade && !activeTrade.tp1Hit) {
+              const tp1Fill = Math.min(c.high, Math.max(c.close, activeTrade.entryPrice * 1.05));
+              activeTrade.tp1Hit = true;
+              activeTrade.tp1Price = tp1Fill;
+              activeTrade.tp1Pct = ((tp1Fill - activeTrade.entryPrice) / activeTrade.entryPrice) * 100;
+            }
             signals.push({
               time: c.time,
               type: 'TAKE_PROFIT_1',
@@ -1205,6 +1342,10 @@ export function calculateSuperTrend(candles, period = TPLUS_SUPERTREND_PERIOD, m
           // Nhánh A: Giá tiếp tục vượt đỉnh lên TP2 (>= 12.0% từ giá mua và có nến cao trào chốt lời)
           if (gainPct >= 12.0 && isReversalCandle) {
             tpStage = 2;
+            if (activeTrade) {
+              const tp2Fill = Math.min(c.high, Math.max(c.close, activeTrade.entryPrice * 1.12));
+              finalizeActiveTrade(i, c.time, tp2Fill, 'TP2');
+            }
             signals.push({
               time: c.time,
               type: 'TAKE_PROFIT_2',
@@ -1226,6 +1367,9 @@ export function calculateSuperTrend(candles, period = TPLUS_SUPERTREND_PERIOD, m
           else if (!hasLockedProfitExit && c.close < runningTrailingStop && runningTrailingStop >= breakEvenPrice) {
             hasLockedProfitExit = true;
             tpStage = 2;
+            if (activeTrade) {
+              finalizeActiveTrade(i, c.time, c.close, 'KHÓA LÃI');
+            }
             const exitGainPct = ((c.close - lastBuyPrice) / lastBuyPrice) * 100;
             signals.push({
               time: c.time,
@@ -1430,7 +1574,251 @@ export function calculateSuperTrend(candles, period = TPLUS_SUPERTREND_PERIOD, m
     isSideway: isCurrentSideway
   };
 
-  return { standardCandles, cloudData, signals, markers, currentSignal, volColors, summary };
+  // Tổng hợp thống kê đếm lệnh Đúng / Sai cho cả Dải XANH (Mua) & Dải HỒNG (Bán/Tránh lỗ)
+  const summarizeSide = (list) => {
+    const total = list.length;
+    let win = 0;
+    let loss = 0;
+    let winSum = 0;
+    let lossSum = 0;
+    for (let k = 0; k < total; k++) {
+      const t = list[k];
+      if (t.isWin) {
+        win++;
+        winSum += t.netPct;
+      } else {
+        loss++;
+        lossSum += Math.abs(t.netPct);
+      }
+    }
+    return {
+      total,
+      win,
+      loss,
+      winRate: total > 0 ? (win / total) * 100 : null,
+      avgWinPct: win > 0 ? winSum / win : null,
+      avgLossPct: loss > 0 ? -(lossSum / loss) : null,
+      profitFactor: lossSum > 0 ? (winSum / lossSum) : (winSum > 0 ? Infinity : null)
+    };
+  };
+
+  const greenTrades = trades.filter(t => t.side === 'GREEN');
+  const pinkTrades = trades.filter(t => t.side === 'PINK');
+  const greenStats = summarizeSide(greenTrades);
+  const pinkStats = summarizeSide(pinkTrades);
+  const overallStats = summarizeSide(trades);
+
+  let openTrade = null;
+  if (activeTrade && activeTrade.entryPrice > 0) {
+    const restPct = ((currentPrice - activeTrade.entryPrice) / activeTrade.entryPrice) * 100;
+    const estNetPct = (activeTrade.tp1Hit ? (0.5 * activeTrade.tp1Pct + 0.5 * restPct) : restPct) - VN_ROUNDTRIP_FEE_PCT;
+    openTrade = {
+      side: 'GREEN',
+      entryDate: activeTrade.entryDate,
+      entryPrice: activeTrade.entryPrice,
+      currentPrice,
+      tp1Hit: activeTrade.tp1Hit,
+      unrealizedPct: estNetPct,
+      holdingBars: Math.max(0, (n - 1) - activeTrade.entryIdx)
+    };
+  } else if (activePinkWave && activePinkWave.entryPrice > 0) {
+    const estAvoidedPct = ((activePinkWave.entryPrice - currentPrice) / activePinkWave.entryPrice) * 100;
+    openTrade = {
+      side: 'PINK',
+      entryDate: activePinkWave.entryDate,
+      entryPrice: activePinkWave.entryPrice,
+      currentPrice,
+      unrealizedPct: estAvoidedPct,
+      holdingBars: Math.max(0, (n - 1) - activePinkWave.entryIdx)
+    };
+  }
+
+  const tradeStats = {
+    totalTrades: overallStats.total,
+    winCount: overallStats.win,
+    lossCount: overallStats.loss,
+    winRate: overallStats.winRate,
+    avgWinPct: greenStats.avgWinPct,
+    avgLossPct: greenStats.avgLossPct,
+    profitFactor: greenStats.profitFactor,
+    green: greenStats,
+    pink: pinkStats,
+    openTrade,
+    skippedSidewayCount,
+    probeCount,
+    trades
+  };
+
+  return { standardCandles, cloudData, signals, markers, currentSignal, volColors, summary, tradeStats };
+}
+
+function formatTradeDateShort(timeVal) {
+  if (timeVal === null || timeVal === undefined) return "--";
+  if (typeof timeVal === "string") {
+    const parts = timeVal.split("-");
+    if (parts.length === 3) {
+      return `${parts[2]}/${parts[1]}`;
+    }
+    return timeVal;
+  }
+  if (typeof timeVal === "number") {
+    const d = new Date(timeVal * 1000);
+    const dd = String(d.getDate()).padStart(2, "0");
+    const mm = String(d.getMonth() + 1).padStart(2, "0");
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mi = String(d.getMinutes()).padStart(2, "0");
+    return `${dd}/${mm} ${hh}:${mi}`;
+  }
+  return String(timeVal);
+}
+
+function renderSuperTrendStatsHud(tradeStats) {
+  const hudEl = document.getElementById("superTrendStatsHud");
+  if (!hudEl) return;
+
+  if (!tradeStats) {
+    hudEl.classList.add("hidden");
+    return;
+  }
+  hudEl.classList.remove("hidden");
+
+  const { totalTrades, winCount, lossCount, winRate, profitFactor, green, pink, openTrade, skippedSidewayCount, trades } = tradeStats;
+
+  const setBarSplit = (winBarId, lossBarId, wCount, tot) => {
+    const wBar = document.getElementById(winBarId);
+    const lBar = document.getElementById(lossBarId);
+    if (!wBar || !lBar) return;
+    if (tot > 0) {
+      const pct = (wCount / tot) * 100;
+      wBar.style.width = `${pct.toFixed(1)}%`;
+      lBar.style.width = `${(100 - pct).toFixed(1)}%`;
+    } else {
+      wBar.style.width = "0%";
+      lBar.style.width = "0%";
+    }
+  };
+
+  const wrColorClass = (wr) => {
+    if (wr === null || wr === undefined) return "text-slate-400";
+    if (wr >= 55) return "text-emerald-400";
+    if (wr >= 40) return "text-amber-400";
+    return "text-rose-400";
+  };
+
+  // Tổng hợp cả 2 chiều XANH + HỒNG
+  safeSetText("stHudTotalBadge", `${totalTrades} lệnh`);
+  safeSetText("stHudWinCount", String(winCount));
+  safeSetText("stHudLossCount", String(lossCount));
+  safeSetText("stHudSideway", String(skippedSidewayCount || 0));
+
+  const winRateEl = document.getElementById("stHudWinRate");
+  if (winRateEl) {
+    winRateEl.innerText = winRate === null ? "--" : `${winRate.toFixed(0)}%`;
+    winRateEl.className = `text-[10px] sm:text-xs font-extrabold ${wrColorClass(winRate)}`;
+  }
+  setBarSplit("stHudWinBar", "stHudLossBar", winCount, totalTrades);
+
+  // Dải XANH (Vào Mua)
+  if (green) {
+    safeSetText("stHudGreenWin", String(green.win));
+    safeSetText("stHudGreenLoss", String(green.loss));
+    const gWrEl = document.getElementById("stHudGreenWR");
+    if (gWrEl) {
+      gWrEl.innerText = green.winRate === null ? "--" : `${green.winRate.toFixed(0)}%`;
+      gWrEl.className = `text-[9px] font-extrabold ${wrColorClass(green.winRate)}`;
+    }
+    setBarSplit("stHudGreenBar", "stHudGreenLossBar", green.win, green.total);
+    const gWinStr = green.avgWinPct !== null ? `+${green.avgWinPct.toFixed(1)}%` : "--";
+    const gLossStr = green.avgLossPct !== null ? `${green.avgLossPct.toFixed(1)}%` : "--";
+    safeSetText("stHudAvgWin", `TB ${gWinStr} / ${gLossStr}`);
+  }
+
+  // Dải HỒNG (Bán / Tránh lỗ)
+  if (pink) {
+    safeSetText("stHudPinkWin", String(pink.win));
+    safeSetText("stHudPinkLoss", String(pink.loss));
+    const pWrEl = document.getElementById("stHudPinkWR");
+    if (pWrEl) {
+      pWrEl.innerText = pink.winRate === null ? "--" : `${pink.winRate.toFixed(0)}%`;
+      pWrEl.className = `text-[9px] font-extrabold ${wrColorClass(pink.winRate)}`;
+    }
+    setBarSplit("stHudPinkBar", "stHudPinkLossBar", pink.win, pink.total);
+    const pSaveStr = pink.avgWinPct !== null ? `Né +${pink.avgWinPct.toFixed(1)}%` : "Né --";
+    safeSetText("stHudPinkAvg", pSaveStr);
+  }
+
+  const pfEl = document.getElementById("stHudPF");
+  if (pfEl) {
+    if (profitFactor === null) {
+      pfEl.innerText = "--";
+      pfEl.className = "text-slate-400 font-bold";
+    } else if (profitFactor === Infinity) {
+      pfEl.innerText = "∞";
+      pfEl.className = "text-emerald-400 font-bold";
+    } else {
+      pfEl.innerText = profitFactor.toFixed(2);
+      pfEl.className = profitFactor >= 1.5
+        ? "text-emerald-400 font-bold"
+        : (profitFactor >= 1.0 ? "text-amber-400 font-bold" : "text-rose-400 font-bold");
+    }
+  }
+
+  const openBadge = document.getElementById("stHudOpenBadge");
+  if (openBadge) {
+    if (openTrade) {
+      const sign = openTrade.unrealizedPct >= 0 ? "+" : "";
+      const sideLabel = openTrade.side === 'GREEN' ? 'Xanh' : 'Hồng';
+      openBadge.innerText = `${sideLabel}: ${sign}${openTrade.unrealizedPct.toFixed(1)}%`;
+      if (openTrade.side === 'GREEN') {
+        openBadge.className = openTrade.unrealizedPct >= 0
+          ? "px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-semibold"
+          : "px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-300 border border-rose-500/30 font-semibold";
+      } else {
+        openBadge.className = openTrade.unrealizedPct >= 0
+          ? "px-1.5 py-0.5 rounded bg-pink-500/15 text-pink-300 border border-pink-500/30 font-semibold"
+          : "px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 font-semibold";
+      }
+      openBadge.classList.remove("hidden");
+    } else {
+      openBadge.classList.add("hidden");
+    }
+  }
+
+  // Render danh sách chi tiết các lệnh đã đóng của cả 2 chiều XANH & HỒNG (mới nhất lên đầu)
+  const listBody = document.getElementById("stHudTradeListBody");
+  if (listBody) {
+    if (!trades || trades.length === 0) {
+      listBody.innerHTML = `<div class="px-3 py-2.5 text-center text-slate-400">Chưa ghi nhận lệnh đã đóng</div>`;
+    } else {
+      const reversed = [...trades].reverse();
+      listBody.innerHTML = reversed.map((t) => {
+        const isGreen = t.side === 'GREEN';
+        const sideCls = isGreen
+          ? "bg-emerald-950/80 text-emerald-300 border-emerald-500/40"
+          : "bg-pink-950/80 text-pink-300 border-pink-500/40";
+        const badgeCls = t.isWin
+          ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/40"
+          : "bg-rose-500/20 text-rose-300 border-rose-500/40";
+        const pctCls = t.isWin ? "text-emerald-400" : "text-rose-400";
+        const sign = t.netPct >= 0 ? "+" : "";
+        return `
+          <div class="px-2.5 py-1.5 hover:bg-slate-900/70 transition">
+            <div class="flex items-center justify-between gap-1">
+              <div class="flex items-center gap-1 min-w-0">
+                <span class="px-1 py-0.2 rounded border text-[8.5px] font-bold ${sideCls}">${isGreen ? "XANH" : "HỒNG"}</span>
+                <span class="px-1 py-0.2 rounded border text-[8.5px] font-bold ${badgeCls}">${t.isWin ? "ĐÚNG" : "SAI"}</span>
+                <span class="text-[9px] text-slate-400 truncate">${t.exitReason} (${t.holdingBars}n)</span>
+              </div>
+              <span class="font-bold flex-shrink-0 ${pctCls}">${sign}${t.netPct.toFixed(1)}%</span>
+            </div>
+            <div class="flex items-center justify-between text-[9px] text-slate-400 mt-0.5">
+              <span>${formatTradeDateShort(t.entryDate)} → ${formatTradeDateShort(t.exitDate)}</span>
+              <span class="text-slate-300">${formatStockPrice(t.entryPrice)} → ${formatStockPrice(t.exitPrice)}</span>
+            </div>
+          </div>`;
+      }).join("");
+    }
+  }
 }
 
 export function updateChartData(candles, resolution = '1D') {
@@ -1450,7 +1838,10 @@ export function updateChartData(candles, resolution = '1D') {
     }
   });
 
-  const { standardCandles, cloudData, signals, currentSignal, volColors, summary } = calculateSuperTrend(candles, TPLUS_SUPERTREND_PERIOD, TPLUS_SUPERTREND_MULTIPLIER, resolution);
+  const isMidtermRes = resolution === '1W' || resolution === '1M';
+  const stPeriod = isMidtermRes ? MIDTERM_SUPERTREND_PERIOD : TPLUS_SUPERTREND_PERIOD;
+  const stMultiplier = isMidtermRes ? MIDTERM_SUPERTREND_MULTIPLIER : TPLUS_SUPERTREND_MULTIPLIER;
+  const { standardCandles, cloudData, signals, currentSignal, volColors, summary, tradeStats } = calculateSuperTrend(candles, stPeriod, stMultiplier, resolution);
 
   // 1. Áp dụng nến tự nhiên & Dải VÙNG MÂY bọc ngoài
   candleSeries.setData(standardCandles);
@@ -1509,6 +1900,7 @@ export function updateChartData(candles, resolution = '1D') {
         isProhibited: defaultExit
       }, summary.currentPrice);
     }
+    renderSuperTrendStatsHud(tradeStats);
   } else {
     if (superTrendCloudPrimitive) superTrendCloudPrimitive.setData([], []);
     candleSeries.setMarkers([]);
@@ -1516,6 +1908,7 @@ export function updateChartData(candles, resolution = '1D') {
     ma50Series.applyOptions({ visible: true });
     const summaryCard = document.getElementById("superTrendSummaryCard");
     if (summaryCard) summaryCard.classList.add("hidden");
+    renderSuperTrendStatsHud(null);
   }
 
   // Luôn đồng bộ các đường mốc giá (Target T+ > Vùng mua > Cắt lỗ) nếu có config

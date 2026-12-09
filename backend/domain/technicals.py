@@ -656,6 +656,7 @@ def calculate_supertrend(highs, lows, closes, period=10, multiplier=2.0, bar_dat
   final_upper = [0.0] * n
   final_lower = [0.0] * n
   trend = [1] * n
+  below_lower_streak = 0
 
   for i in range(n):
     hl2 = (highs[i] + lows[i]) / 2.0
@@ -666,12 +667,26 @@ def calculate_supertrend(highs, lows, closes, period=10, multiplier=2.0, bar_dat
       final_upper[i] = basic_upper
       final_lower[i] = basic_lower
       trend[i] = 1 if closes[i] >= highs[i] * 0.99 else -1
+      below_lower_streak = 0
     else:
       if trend[i - 1] == 1:
         final_upper[i] = basic_upper
         final_lower[i] = basic_lower if basic_lower > final_lower[i - 1] else final_lower[i - 1]
-        trend[i] = -1 if closes[i] < final_lower[i] else 1
+        if closes[i] < final_lower[i]:
+          below_lower_streak += 1
+          # Bộ lọc chống rũ hàng 1 phiên (Anti-Shakeout T+):
+          # Chỉ lật HỒNG khi đóng cửa dưới dải hỗ trợ 2 phiên liên tiếp HOẶC thủng sâu dứt khoát > 1.2 ATR
+          is_decisive_breakdown = closes[i] < (final_lower[i] - 1.2 * atr[i])
+          if below_lower_streak >= 2 or is_decisive_breakdown:
+            trend[i] = -1
+            below_lower_streak = 0
+          else:
+            trend[i] = 1
+        else:
+          below_lower_streak = 0
+          trend[i] = 1
       else:
+        below_lower_streak = 0
         final_upper[i] = basic_upper if basic_upper < final_upper[i - 1] else final_upper[i - 1]
         final_lower[i] = basic_lower
         is_confirmed = (closes[i] >= ma20_series[i]) if ma20_series[i] > 0 else True

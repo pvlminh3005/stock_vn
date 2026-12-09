@@ -99,8 +99,100 @@
   </div>
 
   <!-- Container vẽ biểu đồ (Tối ưu độ cao co giãn trên Mobile 320px / Tablet 400px / Desktop 520px) -->
-  <div id="chartContainer"
-    class="w-full h-[320px] sm:h-[400px] lg:h-[520px] rounded-xl overflow-hidden border border-slate-800 bg-slate-950 relative"></div>
+  <div class="relative w-full">
+    <div id="chartContainer"
+      class="w-full h-[320px] sm:h-[400px] lg:h-[520px] rounded-xl overflow-hidden border border-slate-800 bg-slate-950 relative"></div>
+
+    <!-- HUD THỐNG KÊ COUNT LỆNH XANH & HỒNG (GÓC PHẢI TRÊN BIỂU ĐỒ) -->
+    <div id="superTrendStatsHud"
+      class="hidden absolute top-2.5 right-14 sm:right-[74px] z-20 w-[215px] sm:w-[262px] select-none font-mono">
+      <div class="bg-slate-950/88 backdrop-blur-md border border-slate-700/80 rounded-xl shadow-2xl shadow-black/60 overflow-hidden">
+        <!-- Header bấm để mở/đóng chi tiết lệnh -->
+        <button id="btnToggleStTradeLog" type="button"
+          class="w-full px-2.5 py-1.5 sm:px-3 sm:py-2 flex items-center justify-between gap-1.5 hover:bg-slate-900/70 transition cursor-pointer text-left"
+          title="Bấm để xem lịch sử chi tiết từng lệnh Xanh &amp; Hồng">
+          <div class="flex items-center gap-1.5 min-w-0">
+            <span class="flex items-center gap-0.5 flex-shrink-0">
+              <span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
+              <span class="w-1.5 h-1.5 rounded-full bg-pink-400"></span>
+            </span>
+            <span class="text-[10px] sm:text-[11px] font-bold text-slate-200 tracking-wide truncate">COUNT LỆNH</span>
+            <span id="stHudTotalBadge" class="text-[9px] sm:text-[10px] px-1.5 py-0.5 rounded bg-slate-800/90 text-slate-300 border border-slate-700/70 font-bold">--</span>
+          </div>
+          <div class="flex items-center gap-1.5 flex-shrink-0">
+            <span id="stHudWinRate" class="text-[10px] sm:text-xs font-extrabold text-slate-300">--</span>
+            <i id="stHudChevron" class="fa-solid fa-chevron-down text-[9px] text-slate-400 transition-transform duration-200"></i>
+          </div>
+        </button>
+
+        <!-- Nội dung trực quan: Tổng tỷ lệ + Tách 2 cột Dải XANH (Mua) & Dải HỒNG (Bán) -->
+        <div class="px-2.5 sm:px-3 pb-2 space-y-1.5">
+          <!-- Thanh tỷ lệ tổng Đúng (Xanh) vs Sai (Đỏ) -->
+          <div class="space-y-0.5">
+            <div class="flex items-center justify-between text-[9px] text-slate-400">
+              <span>Đúng: <span id="stHudWinCount" class="text-emerald-400 font-bold">--</span></span>
+              <span>Sai: <span id="stHudLossCount" class="text-rose-400 font-bold">--</span></span>
+            </div>
+            <div class="w-full h-1.5 rounded-full bg-slate-800/90 overflow-hidden flex">
+              <div id="stHudWinBar" class="h-full bg-emerald-500 transition-all duration-300" style="width: 0%;"></div>
+              <div id="stHudLossBar" class="h-full bg-rose-500 transition-all duration-300" style="width: 0%;"></div>
+            </div>
+          </div>
+
+          <!-- 2 cột tách biệt: Dải XANH (Vào Mua) & Dải HỒNG (Bán/Tránh lỗ) -->
+          <div class="grid grid-cols-2 gap-1.5 text-[10px]">
+            <!-- Dải XANH -->
+            <div class="rounded-lg bg-emerald-950/35 border border-emerald-500/30 px-2 py-1 space-y-0.5">
+              <div class="flex items-center justify-between">
+                <span class="text-[9px] font-bold text-emerald-300">XANH</span>
+                <span id="stHudGreenWR" class="text-[9px] font-extrabold text-emerald-400">--</span>
+              </div>
+              <div class="flex items-baseline justify-between text-[10px] sm:text-[11px] font-bold">
+                <span class="text-emerald-400"><span id="stHudGreenWin">--</span>Đ</span>
+                <span class="text-slate-600">/</span>
+                <span class="text-rose-400"><span id="stHudGreenLoss">--</span>S</span>
+              </div>
+              <div class="w-full h-1 rounded-full bg-slate-800/90 overflow-hidden flex">
+                <div id="stHudGreenBar" class="h-full bg-emerald-400 transition-all duration-300" style="width: 0%;"></div>
+                <div id="stHudGreenLossBar" class="h-full bg-rose-500 transition-all duration-300" style="width: 0%;"></div>
+              </div>
+              <div id="stHudAvgWin" class="text-[8.5px] text-slate-400 truncate">--</div>
+            </div>
+
+            <!-- Dải HỒNG -->
+            <div class="rounded-lg bg-pink-950/35 border border-pink-500/30 px-2 py-1 space-y-0.5">
+              <div class="flex items-center justify-between">
+                <span class="text-[9px] font-bold text-pink-300">HỒNG</span>
+                <span id="stHudPinkWR" class="text-[9px] font-extrabold text-pink-400">--</span>
+              </div>
+              <div class="flex items-baseline justify-between text-[10px] sm:text-[11px] font-bold">
+                <span class="text-emerald-400"><span id="stHudPinkWin">--</span>Đ</span>
+                <span class="text-slate-600">/</span>
+                <span class="text-rose-400"><span id="stHudPinkLoss">--</span>S</span>
+              </div>
+              <div class="w-full h-1 rounded-full bg-slate-800/90 overflow-hidden flex">
+                <div id="stHudPinkBar" class="h-full bg-emerald-400 transition-all duration-300" style="width: 0%;"></div>
+                <div id="stHudPinkLossBar" class="h-full bg-rose-500 transition-all duration-300" style="width: 0%;"></div>
+              </div>
+              <div id="stHudPinkAvg" class="text-[8.5px] text-slate-400 truncate">--</div>
+            </div>
+          </div>
+
+          <!-- Chỉ số phụ: Profit Factor, Lọc Sideway, Trạng thái đang mở -->
+          <div class="flex items-center justify-between gap-1 text-[9px] sm:text-[10px] text-slate-400 pt-0.5 border-t border-slate-800/80">
+            <span>PF: <span id="stHudPF" class="text-slate-200 font-bold">--</span></span>
+            <span>Lọc SW: <span id="stHudSideway" class="text-slate-200 font-bold">--</span></span>
+            <span id="stHudOpenBadge" class="hidden px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-semibold"></span>
+          </div>
+        </div>
+
+        <!-- Bảng chi tiết từng lệnh (XANH & HỒNG, mới nhất lên đầu) -->
+        <div id="stHudTradeListPanel" class="hidden border-t border-slate-800 bg-slate-950/95 max-h-[220px] overflow-y-auto">
+          <div id="stHudTradeListBody" class="divide-y divide-slate-800/70 text-[10px]"></div>
+        </div>
+      </div>
+    </div>
+  </div>
   <div class="flex flex-wrap items-center justify-between text-[10px] sm:text-[11px] text-slate-400 pt-1.5 sm:pt-2 pb-1 gap-1.5 sm:gap-2">
     <div class="flex flex-wrap items-center gap-2 sm:gap-4">
       <span class="flex items-center gap-1 text-emerald-400 font-semibold">
