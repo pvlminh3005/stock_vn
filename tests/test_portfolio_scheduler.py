@@ -9,6 +9,7 @@ Verifies:
 
 import os
 import unittest
+from datetime import datetime, timezone, timedelta
 from unittest.mock import patch
 
 os.environ['APP_ENV'] = 'testing'
@@ -224,16 +225,20 @@ class TestPortfolioSchedulerAlerts(unittest.TestCase):
     self.assertIn('SSI', msg)
     self.assertIn('HPG', msg)
 
+  @patch('backend.controllers.screener_controller.get_vn_now')
   @patch('backend.controllers.screener_controller.send_telegram_message')
   @patch('backend.domain.technicals.analyze_technicals_and_scoring')
   @patch('backend.data_providers.entrade_provider.fetch_chart_data')
   @patch('backend.controllers.screener_controller.get_dynamic_liquid_universe')
   @patch('backend.controllers.screener_controller.get_market_board_data')
   def test_scan_supertrend_flip_alerts_triggers_alert(
-      self, mock_board, mock_univ, mock_chart, mock_tech, mock_send
+      self, mock_board, mock_univ, mock_chart, mock_tech, mock_send, mock_now
   ):
-    """Scanner detects SuperTrend flip on a liquid stock and alerts Telegram."""
+    """Scanner detects SuperTrend flip on a liquid stock during market hours and alerts Telegram."""
     from backend.controllers.screener_controller import scan_supertrend_flip_alerts
+    vn_tz = timezone(timedelta(hours=7))
+    # 2026-11-17 (Tuesday) 10:15 VN - trong phiên giao dịch sáng
+    mock_now.return_value = datetime(2026, 11, 17, 10, 15, 0, tzinfo=vn_tz)
     mock_send.return_value = True
 
     mock_board.return_value = {
@@ -270,6 +275,71 @@ class TestPortfolioSchedulerAlerts(unittest.TestCase):
 
     # Calling again should NOT re-alert due to 24h deduplication
     mock_send.reset_mock()
+    scan_supertrend_flip_alerts()
+    mock_send.assert_not_called()
+
+  @patch('backend.controllers.screener_controller.get_vn_now')
+  @patch('backend.controllers.screener_controller.send_telegram_message')
+  @patch('backend.controllers.screener_controller.get_market_board_data')
+  def test_scan_supertrend_flip_alerts_skips_outside_market_hours(
+      self, mock_board, mock_send, mock_now
+  ):
+    """Scanner must NOT run or send alerts after market close or after midnight."""
+    from backend.controllers.screener_controller import scan_supertrend_flip_alerts
+    vn_tz = timezone(timedelta(hours=7))
+
+    # 00:11 sáng Thứ 4 (sau nửa đêm) & 17:35 tối Thứ 2 (ngoài giờ giao dịch)
+    for dt in [
+        datetime(2026, 12, 9, 0, 11, 45, tzinfo=vn_tz),
+        datetime(2026, 11, 30, 17, 35, 0, tzinfo=vn_tz),
+    ]:
+      mock_now.return_value = dt
+      scan_supertrend_flip_alerts()
+
+    mock_board.assert_not_called()
+    mock_send.assert_not_called()
+
+  @patch('backend.controllers.screener_controller.get_vn_now')
+  @patch('backend.controllers.screener_controller.send_telegram_message')
+  @patch('backend.domain.technicals.analyze_technicals_and_scoring')
+  @patch('backend.data_providers.entrade_provider.fetch_chart_data')
+  @patch('backend.controllers.screener_controller.get_dynamic_liquid_universe')
+  @patch('backend.controllers.screener_controller.get_market_board_data')
+  def test_scan_supertrend_flip_alerts_skips_stale_signal_date(
+      self, mock_board, mock_univ, mock_chart, mock_tech, mock_send, mock_now
+  ):
+    """Scanner must NOT re-alert a flip whose signalDate belongs to a previous trading day."""
+    from backend.controllers.screener_controller import scan_supertrend_flip_alerts
+    vn_tz = timezone(timedelta(hours=7))
+    # 2026-12-09 (Wednesday) 09:05 VN - đầu phiên nhưng nến mới nhất vẫn là của ngày hôm qua 2026-12-08
+    mock_now.return_value = datetime(2026, 12, 9, 9, 5, 0, tzinfo=vn_tz)
+    mock_send.return_value = True
+
+    mock_board.return_value = {
+        'GAS': {
+            'matchedPrice': 75000.0,
+            'priceChangePercent': 1.2,
+            'nmTotalTradedValue': 40_000_000_000,
+            'totalVolume': 530000,
+        }
+    }
+    mock_univ.return_value = ['GAS']
+    mock_chart.return_value = {'c': [74.0] * 30, 't': [1700000000] * 30}
+    mock_tech.return_value = {
+        'ma20': 73000.0,
+        'support': 72000.0,
+        'resistance': 79000.0,
+        'volMa20': 400000,
+        'adx': {'adx': 24.0, 'is_sideway': False},
+        'supertrend': {
+            'isFlipBuy': True,
+            'isBullish': True,
+            'signalDate': '2026-12-08',
+            'brokenBand': 74500.0,
+            'supportBand': 72000.0,
+        }
+    }
+
     scan_supertrend_flip_alerts()
     mock_send.assert_not_called()
 

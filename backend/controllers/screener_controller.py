@@ -382,16 +382,17 @@ def scan_supertrend_flip_alerts():
   - Lật Xanh (Bullish, ADX >= 20)
   - Chuyển Chờ Trend (Sideway, ADX < 20) - Như trường hợp DBC ngày 09/11/2026.
 
-  Cơ chế bảo vệ Limit Rate:
-  1. Smart Cache Entrade: Sử dụng cache nến 1D (TTL 10m) + merge nến live trong RAM -> Không tốn request Entrade.
-  2. Cooldown 24h: Khóa theo key f'SUPERTREND_FLIP_{today_str}_{sym}' -> Mỗi mã chỉ phát tín hiệu 1 lần/ngày.
-  3. Telegram Rate Limiter: Tối đa 2 tin lẻ (cách nhau 1.2s), nếu >= 3 mã thì gộp 1 bản tin tổng hợp.
+  Cơ chế bảo vệ Limit Rate & Chống bắn lại tín hiệu cũ ngoài phiên:
+  1. Chỉ quét trong khung giờ giao dịch (is_market_hours: 09:00-11:35 & 12:55-15:05, T2-T6).
+  2. Đối chiếu signalDate của cây nến đảo chiều phải đúng ngày hôm nay (today_str) để không bắn lại nến phiên trước.
+  3. Smart Cache Entrade: Sử dụng cache nến 1D (TTL 10m) + merge nến live trong RAM -> Không tốn request Entrade.
+  4. Cooldown 24h: Khóa theo key f'SUPERTREND_FLIP_{signal_date}_{sym}' -> Mỗi mã chỉ phát tín hiệu 1 lần/ngày.
+  5. Telegram Rate Limiter: Tối đa 2 tin lẻ (cách nhau 1.2s), nếu >= 3 mã thì gộp 1 bản tin tổng hợp.
   """
-  now_vn = time.gmtime(time.time() + 7 * 3600)
-  today_str = time.strftime('%Y-%m-%d', now_vn)
-  is_weekday = now_vn.tm_wday < 5
-  if not is_weekday:
+  now_vn = get_vn_now()
+  if not is_market_hours(now_vn):
     return
+  today_str = now_vn.strftime('%Y-%m-%d')
 
   market_board = get_market_board_data() or {}
   if not market_board:
@@ -435,6 +436,12 @@ def scan_supertrend_flip_alerts():
     if not st.get('isFlipBuy'):
       continue
 
+    # Chỉ phát cảnh báo cho tín hiệu đảo chiều hình thành đúng phiên hôm nay
+    # (chống bắn lại nến cũ của phiên hôm trước khi qua ngày mới hoặc đầu phiên chưa có nến mới)
+    signal_date = str(st.get('signalDate') or '').strip()
+    if not signal_date or signal_date != today_str:
+      continue
+
     # Kiểm tra điều kiện xác nhận kỹ thuật an toàn:
     # Giá hiện tại phải đóng/khớp trên MA20 (đúng chuẩn xác nhận lật xanh)
     ma20 = tech.get('ma20', 0)
@@ -456,8 +463,8 @@ def scan_supertrend_flip_alerts():
 
     s1 = tech.get('support', st.get('supportBand', round(p * 0.95, -2)))
     r1 = tech.get('resistance', round(p * 1.08, -2))
-    signal_date = st.get('signalDate') or today_str
     trigger_p = st.get('brokenBand', p)
+    flip_key = f'SUPERTREND_FLIP_{signal_date}_{sym}'
 
     new_flips.append({
         'symbol': sym,
@@ -540,11 +547,12 @@ def _screener_worker_loop():
         except Exception as errAlert:
           print('Lỗi đánh giá Telegram alert:', errAlert)
 
-      # Quét cảnh báo đảo chiều lật dải SuperTrend (Chờ Trend / Mua Mới) trên toàn bộ Universe
-      try:
-        scan_supertrend_flip_alerts()
-      except Exception as errFlip:
-        print('Lỗi quét SuperTrend flip alert:', errFlip)
+      # Chỉ quét cảnh báo đảo chiều lật dải SuperTrend trong giờ giao dịch để tránh bắn lại tín hiệu cũ buổi tối/đêm
+      if in_market:
+        try:
+          scan_supertrend_flip_alerts()
+        except Exception as errFlip:
+          print('Lỗi quét SuperTrend flip alert:', errFlip)
       
       if in_market:
         time.sleep(_CACHE_TTL_SEC)  # 3 phút trong phiên giao dịch
