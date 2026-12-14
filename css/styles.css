@@ -494,3 +494,20 @@ button:active:not(:disabled) {
 .animate-fadeIn {
   animation: modalFadeIn 0.22s cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
+
+/* SuperTrend Stats HUD Toggle Animation */
+@keyframes hudPanelPopIn {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.hud-panel-enter {
+  transform-origin: top right;
+  animation: hudPanelPopIn 0.18s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}

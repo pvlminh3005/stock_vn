@@ -27,6 +27,66 @@ let cachedCandles = [];
 let cachedResolution = '1D';
 let isSuperTrendToggleAttached = false;
 let isStHudToggleAttached = false;
+let isStHudVisibilityAttached = false;
+let hasActiveStHudData = false;
+let lastHudViewportIsMobile = null;
+const ST_HUD_STORAGE_PREFIX = 'stock_rt_st_hud_visible_';
+
+function isMobileHudViewport() {
+  return typeof window !== 'undefined' && window.innerWidth < 640;
+}
+
+function getStHudVisibilityPreference() {
+  const isMob = isMobileHudViewport();
+  const key = `${ST_HUD_STORAGE_PREFIX}${isMob ? 'mobile' : 'desktop'}`;
+  try {
+    const saved = window.localStorage.getItem(key);
+    if (saved === '1') return true;
+    if (saved === '0') return false;
+  } catch (_) {}
+  // Mặc định thu gọn trên điện thoại (<640px) để không che biểu đồ, mở rộng trên màn hình lớn
+  return !isMob;
+}
+
+function setStHudVisibilityPreference(isVisible) {
+  const isMob = isMobileHudViewport();
+  const key = `${ST_HUD_STORAGE_PREFIX}${isMob ? 'mobile' : 'desktop'}`;
+  try {
+    window.localStorage.setItem(key, isVisible ? '1' : '0');
+  } catch (_) {}
+}
+
+function applyStHudVisibility(isVisible) {
+  const wrapEl = document.getElementById("superTrendStatsHudWrap");
+  const hudEl = document.getElementById("superTrendStatsHud");
+  const showBtn = document.getElementById("btnShowStStatsHud");
+  const hideBtn = document.getElementById("btnHideStStatsHud");
+  if (!wrapEl || !hudEl) return;
+
+  if (!hasActiveStHudData) {
+    wrapEl.classList.add("hidden");
+    hudEl.classList.add("hidden");
+    if (showBtn) showBtn.classList.add("hidden");
+    return;
+  }
+
+  wrapEl.classList.remove("hidden");
+  if (isVisible) {
+    hudEl.classList.remove("hidden");
+    if (showBtn) {
+      showBtn.classList.add("hidden");
+      showBtn.setAttribute("aria-expanded", "true");
+    }
+    if (hideBtn) hideBtn.setAttribute("aria-expanded", "true");
+  } else {
+    hudEl.classList.add("hidden");
+    if (showBtn) {
+      showBtn.classList.remove("hidden");
+      showBtn.setAttribute("aria-expanded", "false");
+    }
+    if (hideBtn) hideBtn.setAttribute("aria-expanded", "false");
+  }
+}
 
 /**
  * Helper: Vẽ hình chữ nhật bo góc trên Canvas 2D
@@ -872,6 +932,13 @@ export function initChart() {
         if (cachedPriceLinesConfig) {
           setChartPriceLines(cachedPriceLinesConfig);
         }
+        const nowMob = isMobileHudViewport();
+        if (lastHudViewportIsMobile !== nowMob) {
+          lastHudViewportIsMobile = nowMob;
+          if (hasActiveStHudData) {
+            applyStHudVisibility(getStHudVisibilityPreference());
+          }
+        }
       }
     });
     isResizeListenerAttached = true;
@@ -900,6 +967,26 @@ export function initChart() {
       }
     });
     isStHudToggleAttached = true;
+  }
+
+  // SuperTrend Stats HUD Show/Hide Toggle (chống che biểu đồ trên màn hình nhỏ)
+  const showHudBtn = document.getElementById("btnShowStStatsHud");
+  const hideHudBtn = document.getElementById("btnHideStStatsHud");
+  if ((showHudBtn || hideHudBtn) && !isStHudVisibilityAttached) {
+    if (showHudBtn) {
+      showHudBtn.addEventListener("click", () => {
+        setStHudVisibilityPreference(true);
+        applyStHudVisibility(true);
+      });
+    }
+    if (hideHudBtn) {
+      hideHudBtn.addEventListener("click", () => {
+        setStHudVisibilityPreference(false);
+        applyStHudVisibility(false);
+      });
+    }
+    lastHudViewportIsMobile = isMobileHudViewport();
+    isStHudVisibilityAttached = true;
   }
 }
 
@@ -1677,10 +1764,12 @@ function renderSuperTrendStatsHud(tradeStats) {
   if (!hudEl) return;
 
   if (!tradeStats) {
-    hudEl.classList.add("hidden");
+    hasActiveStHudData = false;
+    applyStHudVisibility(false);
     return;
   }
-  hudEl.classList.remove("hidden");
+  hasActiveStHudData = true;
+  applyStHudVisibility(getStHudVisibilityPreference());
 
   const { totalTrades, winCount, lossCount, winRate, profitFactor, green, pink, openTrade, skippedSidewayCount, trades } = tradeStats;
 
@@ -1715,6 +1804,11 @@ function renderSuperTrendStatsHud(tradeStats) {
   if (winRateEl) {
     winRateEl.innerText = winRate === null ? "--" : `${winRate.toFixed(0)}%`;
     winRateEl.className = `text-[10px] sm:text-xs font-extrabold ${wrColorClass(winRate)}`;
+  }
+  const pillWinRateEl = document.getElementById("stHudPillWinRate");
+  if (pillWinRateEl) {
+    pillWinRateEl.innerText = winRate === null ? "--" : `${winRate.toFixed(0)}%`;
+    pillWinRateEl.className = `px-1.5 py-0.2 rounded-full bg-slate-800/90 border border-slate-700/70 text-[9.5px] sm:text-[10px] font-extrabold ${wrColorClass(winRate)}`;
   }
   setBarSplit("stHudWinBar", "stHudLossBar", winCount, totalTrades);
 
