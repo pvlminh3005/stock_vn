@@ -14,6 +14,7 @@ from backend.data_providers.market_board_provider import get_market_board_data
 from backend.data_providers.entrade_provider import fetch_chart_data, fetch_intraday_snapshot
 from backend.data_providers.stock_quote_provider import resolve_stock_realtime_quote
 from backend.data_providers.news_provider import fetch_live_multi_sources
+from backend.data_providers.corporate_event_provider import check_gdkhq_dead_zone
 from backend.domain.valuation import get_fundamental_profile
 from backend.domain.technicals import analyze_technicals_and_scoring
 from backend.domain.regime import evaluate_market_regime
@@ -125,6 +126,14 @@ def handle_stock_detail(ticker, resolution='1D'):
       resolution=resolution,
   )
 
+  # Kiểm tra cửa sổ chết thanh toán T+2 trước ngày GDKHQ (cổ tức CP / quyền mua)
+  corporate_event = check_gdkhq_dead_zone(ticker)
+  if corporate_event.get('isBlocked'):
+    hr = decision_output.setdefault('hardRules', {'triggeredCount': 0, 'rules': [], 'isClean': True})
+    hr.setdefault('rules', []).append(f"⚠️ CỬA SỔ GDKHQ T+2: {corporate_event.get('reason', '')}")
+    hr['triggeredCount'] = len(hr['rules'])
+    hr['isClean'] = False
+
   # Lịch sử VCI chỉ dùng nội bộ để định giá, không trả về giao diện
   fundamental_info.pop('vciHistory', None)
 
@@ -154,5 +163,6 @@ def handle_stock_detail(ticker, resolution='1D'):
       'futureOutlook': future_outlook,
       'riskEngine': risk_engine_report,
       'decisionEngine': decision_output,
+      'corporateEvent': corporate_event,
   }
 

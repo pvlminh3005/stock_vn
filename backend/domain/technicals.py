@@ -127,6 +127,9 @@ def calculate_relative_strength(stock_dates, stock_closes, vnindex_series):
         'rsScore': 50,
         'rsStatus': 'neutral',
         'rsColor': 'amber',
+        'stockAlpha10D': 0.0,
+        'stockPerf10D': 0.0,
+        'vniPerf10D': 0.0,
         'stockAlpha1M': 0.0,
         'stockAlpha3M': 0.0,
         'stockPerf1M': 0.0,
@@ -135,23 +138,29 @@ def calculate_relative_strength(stock_dates, stock_closes, vnindex_series):
         'vniPerf3M': 0.0,
     }
 
+  n_10d = min(10, len(stock_closes) - 1)
   n_1m = min(20, len(stock_closes) - 1)
   n_3m = min(60, len(stock_closes) - 1)
 
   stk_now = stock_closes[-1]
+  stk_10d_ago = stock_closes[-1 - n_10d]
   stk_1m_ago = stock_closes[-1 - n_1m]
   stk_3m_ago = stock_closes[-1 - n_3m]
 
   vni_now = vnindex_closes[-1]
+  vni_10d_ago = vnindex_closes[-1 - n_10d]
   vni_1m_ago = vnindex_closes[-1 - n_1m]
   vni_3m_ago = vnindex_closes[-1 - n_3m]
 
+  stk_perf_10d = ((stk_now - stk_10d_ago) / stk_10d_ago) * 100.0 if stk_10d_ago > 0 else 0.0
   stk_perf_1m = ((stk_now - stk_1m_ago) / stk_1m_ago) * 100.0 if stk_1m_ago > 0 else 0.0
   stk_perf_3m = ((stk_now - stk_3m_ago) / stk_3m_ago) * 100.0 if stk_3m_ago > 0 else 0.0
 
+  vni_perf_10d = ((vni_now - vni_10d_ago) / vni_10d_ago) * 100.0 if vni_10d_ago > 0 else 0.0
   vni_perf_1m = ((vni_now - vni_1m_ago) / vni_1m_ago) * 100.0 if vni_1m_ago > 0 else 0.0
   vni_perf_3m = ((vni_now - vni_3m_ago) / vni_3m_ago) * 100.0 if vni_3m_ago > 0 else 0.0
 
+  alpha_10d = stk_perf_10d - vni_perf_10d
   alpha_1m = stk_perf_1m - vni_perf_1m
   alpha_3m = stk_perf_3m - vni_perf_3m
 
@@ -180,6 +189,9 @@ def calculate_relative_strength(stock_dates, stock_closes, vnindex_series):
       'rsScore': rs_score,
       'rsStatus': rs_status,
       'rsColor': rs_color,
+      'stockAlpha10D': round(alpha_10d, 1),
+      'stockPerf10D': round(stk_perf_10d, 1),
+      'vniPerf10D': round(vni_perf_10d, 1),
       'stockAlpha1M': round(alpha_1m, 1),
       'stockAlpha3M': round(alpha_3m, 1),
       'stockPerf1M': round(stk_perf_1m, 1),
@@ -1220,14 +1232,14 @@ def analyze_technicals_and_scoring(
   vol_ratio = round(projected_vol / vol_ma20, 2) if vol_ma20 > 0 else 1.0
   vol_signal, vol_color = classify_volume_signal(vol_ratio, day_change_pct, is_partial)
 
-  buy_active = item.get('stockBUVol', 0) if item else 0
-  sell_active = item.get('stockSDVol', 0) if item else 0
+  buy_active = (item.get('buyVol') or item.get('stockBUVol') or 0) if item else 0
+  sell_active = (item.get('sellVol') or item.get('stockSDVol') or 0) if item else 0
   total_active = buy_active + sell_active
-  buy_ratio = round((buy_active / total_active) * 100, 1) if total_active else 50.0
+  buy_ratio = round((buy_active / total_active) * 100, 1) if total_active else float(item.get('buyRatio', 50.0) if item else 50.0)
 
   buy_foreign = item.get('buyForeignQtty', 0) if item else 0
   sell_foreign = item.get('sellForeignQtty', 0) if item else 0
-  foreign_net = buy_foreign - sell_foreign
+  foreign_net = (item.get('foreignNet') if item and item.get('foreignNet') is not None else (buy_foreign - sell_foreign))
 
   atr14 = calculate_atr(highs, lows, closes, period=14)
   if atr14 <= 0:
@@ -1364,6 +1376,17 @@ def analyze_technicals_and_scoring(
   if multi_tf.get('isAlignedBullish'): ta_score += 8
   elif multi_tf.get('isSevereDowntrend'): ta_score -= 10
 
+  # Trừ điểm & hạ bậc khi SuperTrend lật HỒNG / gãy xu hướng hoặc xuất hiện phân phối rõ nét
+  dist_sig_cnt = position_holding.get('distributionSignalCount', 0)
+  if supertrend_tplus.get('isFlipSell'):
+    ta_score -= 22
+  elif supertrend_tplus.get('isBearish'):
+    ta_score -= 12
+  if dist_sig_cnt >= 4:
+    ta_score -= 20
+  elif dist_sig_cnt == 3:
+    ta_score -= 12
+
   ta_score = max(10, min(98, ta_score))
 
   if rsi > 70 or (rsi > 68 and foreign_net < -50000):
@@ -1458,7 +1481,13 @@ def analyze_technicals_and_scoring(
   else:
     total_score = ta_score
 
-  if ta_score >= 75 and fa_score >= 70:
+  if supertrend_tplus.get('isFlipSell') or dist_sig_cnt >= 4:
+    overall_status = '⚠️ CẢNH BÁO PHÂN PHỐI: Gãy dải SuperTrend / tín hiệu chốt lời'
+    overall_color = STATUS_COLOR_RISK
+  elif dist_sig_cnt == 3 and ta_score >= 60:
+    overall_status = '⚠️ THẬN TRỌNG: Có 3/5 dấu hiệu phân phối ngắn hạn'
+    overall_color = STATUS_COLOR_NEUTRAL
+  elif ta_score >= 75 and fa_score >= 70:
     overall_status = '🌟 CỔ PHIẾU HOÀN HẢO: FA xuất sắc & Dòng tiền T+ bùng nổ'
     overall_color = STATUS_COLOR_PERFECT
   elif ta_score >= 70:

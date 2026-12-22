@@ -62,9 +62,9 @@ def fetch_live_multi_sources(ticker, market_item=None, fundamental_info=None, cu
     for r in records:
       if r.get('source') == 'Bảng Giá Thị Trường Realtime':
         vol = item.get('stockVol', 0) if item else 0
-        buy_vol = item.get('stockBUVol', 0) if item else 0
-        sell_vol = item.get('stockSDVol', 0) if item else 0
-        f_net = (item.get('buyForeignQtty', 0) - item.get('sellForeignQtty', 0)) if item else 0
+        buy_vol = (item.get('buyVol') or item.get('stockBUVol') or 0) if item else 0
+        sell_vol = (item.get('sellVol') or item.get('stockSDVol') or 0) if item else 0
+        f_net = (item.get('foreignNet') if item and item.get('foreignNet') is not None else ((item.get('buyForeignQtty', 0) - item.get('sellForeignQtty', 0)) if item else 0))
         r['title'] = (
             f"Khớp lệnh {current_price:,.0f} ({pct_change:+.2f}%) | KL: {vol:,.0f} cp | "
             f"Mua CĐ: {buy_vol:,.0f} vs Bán CĐ: {sell_vol:,.0f} | NN ròng: {f_net:,.0f} cp"
@@ -253,9 +253,9 @@ def fetch_live_multi_sources(ticker, market_item=None, fundamental_info=None, cu
 
   # 5. Bảng Giá Thị Trường Realtime
   vol = item.get('stockVol', 0) if item else 0
-  buy_vol = item.get('stockBUVol', 0) if item else 0
-  sell_vol = item.get('stockSDVol', 0) if item else 0
-  f_net = (item.get('buyForeignQtty', 0) - item.get('sellForeignQtty', 0)) if item else 0
+  buy_vol = (item.get('buyVol') or item.get('stockBUVol') or 0) if item else 0
+  sell_vol = (item.get('sellVol') or item.get('stockSDVol') or 0) if item else 0
+  f_net = (item.get('foreignNet') if item and item.get('foreignNet') is not None else ((item.get('buyForeignQtty', 0) - item.get('sellForeignQtty', 0)) if item else 0))
   flow_title = (
       f"Khớp lệnh {current_price:,.0f} ({pct_change:+.2f}%) | KL: {vol:,.0f} cp | "
       f"Mua CĐ: {buy_vol:,.0f} vs Bán CĐ: {sell_vol:,.0f} | Khối ngoại ròng: {f_net:,.0f} cp"

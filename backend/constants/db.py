@@ -25,6 +25,7 @@ COLL_MARKET_SNAPSHOT = 'market_board_snapshot'    # Snapshot bảng giá realtim
 COLL_FUNDAMENTALS = 'fundamentals'                # Dữ liệu tài chính & chỉ số cơ bản (P/E, P/B, ROE, EPS,...)
 COLL_VCI_HISTORY = 'vci_history'                  # Lịch sử phân tích & tín hiệu kỹ thuật VCI
 COLL_SCREENER_SNAPSHOTS = 'screener_snapshots'    # Snapshot kết quả bộ lọc quét Top cơ hội T+
+COLL_RECOMMENDATION_OUTCOMES = 'recommendation_outcomes'  # Hậu kiểm kết quả đề xuất T+2 / T+5 (tách v1_legacy vs v2)
 
 
 # ==================== TỔNG HỢP DICTIONARY TRA CỨU ====================
@@ -39,5 +40,6 @@ COLLECTIONS_METADATA = {
     COLL_FUNDAMENTALS: "Chỉ số tài chính cơ bản, định giá doanh nghiệp và rủi ro pha loãng",
     COLL_VCI_HISTORY: "Lịch sử dữ liệu kỹ thuật và dòng tiền VCI theo từng phiên",
     COLL_SCREENER_SNAPSHOTS: "Kết quả quét tự động Top cơ hội lướt sóng T+ trong phiên",
+    COLL_RECOMMENDATION_OUTCOMES: "Hậu kiểm vòng đời đề xuất sau chiều T+2 và T+5 (phục vụ đánh giá Win-Rate thực tế)",
 }
 

@@ -86,8 +86,9 @@ function renderCards(opportunities) {
   if (!container) return;
 
   // Cập nhật số lượng đếm trên từng Tab
+  const boTypes = ['BREAKOUT_T0', 'BREAKOUT_PIVOT', 'DRY_BASE_OUTLIER', 'WASHOUT_SPRING'];
   const allCount = opportunities ? opportunities.length : 0;
-  const boCount = opportunities ? opportunities.filter(o => ['BREAKOUT_T0', 'BREAKOUT_PIVOT'].includes(o.tagType || o.tier)).length : 0;
+  const boCount = opportunities ? opportunities.filter(o => boTypes.includes(o.tagType || o.tier)).length : 0;
   const pbCount = opportunities ? opportunities.filter(o => (o.tagType || o.tier) === 'PULLBACK_T1_T2').length : 0;
 
   const elAll = document.getElementById('tabCountAll');
@@ -100,7 +101,7 @@ function renderCards(opportunities) {
   // Lọc danh sách theo Tab đang chọn
   let filtered = opportunities || [];
   if (currentFilter === 'BREAKOUT') {
-    filtered = filtered.filter(o => ['BREAKOUT_T0', 'BREAKOUT_PIVOT'].includes(o.tagType || o.tier));
+    filtered = filtered.filter(o => boTypes.includes(o.tagType || o.tier));
   } else if (currentFilter === 'PULLBACK') {
     filtered = filtered.filter(o => (o.tagType || o.tier) === 'PULLBACK_T1_T2');
   }
@@ -139,8 +140,8 @@ function renderCards(opportunities) {
     waitTimeHint = h > 0 ? `${h}h${m > 0 ? m + 'p' : ''}` : `${m}p`;
   }
 
-  const html = opportunities.map(opp => {
-    const isBreakout = ['BREAKOUT_T0', 'BREAKOUT_PIVOT'].includes(opp.tagType || opp.tier);
+  const html = filtered.map(opp => {
+    const isBreakout = ['BREAKOUT_T0', 'BREAKOUT_PIVOT', 'DRY_BASE_OUTLIER', 'WASHOUT_SPRING'].includes(opp.tagType || opp.tier);
     const isSectorWave = !!opp.isSectorWave;
     const isActive = activeTicker && activeTicker.toUpperCase() === opp.symbol.toUpperCase();
     const actionStatus = opp.actionStatus || 'BUY_READY';
@@ -401,6 +402,25 @@ export async function loadTopTPlusOpportunities(isSilent = false, forceRefresh =
     if (Array.isArray(rawList)) {
       cachedOpportunities = rawList;
       renderCards(cachedOpportunities);
+
+      const regimeLabelEl = document.getElementById('topTPlusRegimeLabel');
+      const regimeBadgeEl = document.getElementById('topTPlusRegimeBadge');
+      if (regimeLabelEl && regimeBadgeEl) {
+        const regName = res.marketRegime || '--';
+        const momState = res.momentumState || '';
+        const bPct = (res.breadthPct !== undefined && res.breadthPct !== null) ? `${Number(res.breadthPct).toFixed(1)}%` : '--';
+        const bChg = (res.breadthChange3D !== undefined && res.breadthChange3D !== null) ? `${Number(res.breadthChange3D) >= 0 ? '+' : ''}${Number(res.breadthChange3D).toFixed(1)}%` : '';
+        regimeLabelEl.innerText = `Regime: ${regName}${momState ? ` (${momState})` : ''} | >MA20: ${bPct}${bChg ? ` (Δ3P ${bChg})` : ''}`;
+        if (momState === 'FALLING_KNIFE' || regName === 'NO_NEW_RISK') {
+          regimeBadgeEl.className = 'hidden sm:flex items-center gap-1.5 px-2 py-0.5 rounded-lg bg-rose-950/60 border border-rose-700/60 text-[10px] font-mono text-rose-300';
+        } else if (momState === 'THRUST_RECOVERY') {
+          regimeBadgeEl.className = 'hidden sm:flex items-center gap-1.5 px-2 py-0.5 rounded-lg bg-cyan-950/60 border border-cyan-700/60 text-[10px] font-mono text-cyan-300';
+        } else if (momState === 'EUPHORIA_PEAK') {
+          regimeBadgeEl.className = 'hidden sm:flex items-center gap-1.5 px-2 py-0.5 rounded-lg bg-amber-950/60 border border-amber-700/60 text-[10px] font-mono text-amber-300';
+        } else {
+          regimeBadgeEl.className = 'hidden sm:flex items-center gap-1.5 px-2 py-0.5 rounded-lg bg-slate-950 border border-slate-800 text-[10px] font-mono text-slate-300';
+        }
+      }
 
       const updateTimeEl = document.getElementById('topTPlusUpdateTime');
       if (updateTimeEl) {

@@ -33,6 +33,7 @@ class TestBusinessLogicReview(unittest.TestCase):
         'supertrend': {'isBullish': True, 'isFlipBuy': True},
         'ema9': 10450,
         'volMa20': 1500000,
+        'rs': {'rsScore': 80, 'stockAlpha10D': 9.5},
         'relativeStrength': {'rsScore': 80},
     }
     market_item = {
@@ -67,6 +68,7 @@ class TestBusinessLogicReview(unittest.TestCase):
         'supertrend': {'isBullish': True, 'isFlipBuy': True},
         'ema9': 10450,
         'volMa20': 1500000,
+        'rs': {'rsScore': 80, 'stockAlpha10D': 9.5},
         'relativeStrength': {'rsScore': 80},
     }
     market_item = {

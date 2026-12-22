@@ -256,7 +256,7 @@ def evaluate_securities_risk_engine(ticker, sector, current_price, fundamental_i
 
   buy_f = item.get('buyForeignQtty', 0) if item else 0
   sell_f = item.get('sellForeignQtty', 0) if item else 0
-  foreign_net = buy_f - sell_f
+  foreign_net = item.get('foreignNet') if (item and item.get('foreignNet') is not None) else (buy_f - sell_f)
   vol_ratio = technical_info.get('volRatio', 1.0)
   buy_ratio = technical_info.get('buyRatio', 50.0)
 

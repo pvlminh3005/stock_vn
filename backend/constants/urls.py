@@ -72,6 +72,11 @@ def build_vietcap_group_url(group: str) -> str:
     return f"{VIETCAP_TRADING_BASE_URL}/api/price/symbols/getByGroup?group={group.strip().upper()}"
 
 
+def build_vietcap_price_list_url() -> str:
+    """Tạo URL lấy batch bảng giá thời gian thực (NN, VWAP, trần/sàn, trạng thái giao dịch) từ Vietcap Trading API."""
+    return f"{VIETCAP_TRADING_BASE_URL}/api/price/symbols/getList"
+
+
 def build_vietcap_company_url(symbol: str) -> str:
     """Tạo URL lấy hồ sơ tổng quan doanh nghiệp từ Vietcap IQ."""
     return f"{VIETCAP_IQ_BASE_URL}/api/iq-insight-service/v1/company/{symbol.strip().upper()}"

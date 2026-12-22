@@ -191,6 +191,12 @@ def _route_telegram_logs(params):
   from backend.db.portfolio_db import get_telegram_sent_logs
   return 200, {'status': 'success', 'data': get_telegram_sent_logs(limit=limit_val)}
 
+
+def _route_recommendations_stats(params):
+  force = params.get('refresh', ['0'])[0] in ('1', 'true', 'True')
+  from backend.domain.outcome_tracker import sync_and_get_recommendation_stats
+  return 200, sync_and_get_recommendation_stats(force_refresh=force)
+
 def _route_portfolio_get(params):
   return 200, handle_get_portfolio()
 
@@ -217,6 +223,7 @@ GET_ROUTES = {
     '/api/portfolio-sectors': _route_portfolio_sectors,
     '/api/telegram/test': _route_telegram_test,
     '/api/telegram/logs': _route_telegram_logs,
+    '/api/recommendations/stats': _route_recommendations_stats,
     '/api/portfolio': _route_portfolio_get,
     '/api/portfolio/scan': _route_portfolio_scan,
     '/api/portfolio/delete': _route_portfolio_delete_get,

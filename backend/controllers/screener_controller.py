@@ -35,6 +35,11 @@ from backend.db.portfolio_db import (
     is_alert_already_sent,
     record_alert_sent,
 )
+from backend.constants.alerts import (
+    AlertPriority,
+    AlertType,
+    get_alert_priority,
+)
 
 _TOP_TPLUS_CACHE = {
     'timestamp': 0,
@@ -79,12 +84,16 @@ def _is_sweet_spot_new_buy(stock: dict, is_early_session: bool = False) -> tuple
   price = float(stock.get('price') or stock.get('p') or 0.0)
   change_pct = float(stock.get('changePct') or stock.get('pct_change') or 0.0)
   dist_s1 = float(stock.get('distToS1', 99.0))
-  is_pivot = bool(stock.get('isBreakoutPivot') or stock.get('tagType') == 'BREAKOUT_PIVOT')
+  tag_type = str(stock.get('tagType') or '')
+  is_pivot = bool(stock.get('isBreakoutPivot') or tag_type == 'BREAKOUT_PIVOT')
+  is_pullback_tag = (tag_type == 'PULLBACK_T1_T2')
+  is_dry_base = bool(stock.get('isDryBaseOutlier') or tag_type == 'DRY_BASE_OUTLIER')
+  is_washout = bool(stock.get('isWashoutSpring') or tag_type == 'WASHOUT_SPRING')
   tp1_pct = float(stock.get('mainUpsidePct') if is_pivot else (stock.get('tp1Pct') or stock.get('mainUpsidePct') or 0.0))
   net_rr = float(stock.get('netRR') or stock.get('net_rr') or 0.0)
   vol_run_rate = float(stock.get('volRunRate') or stock.get('volRatio') or 0.0)
   buy_ratio = float(stock.get('buyRatio') or stock.get('buy_ratio') or 0.0)
-  is_leader = bool(stock.get('isMarketLeader') or 'LEADER' in action_status)
+  is_leader = bool(stock.get('isMarketLeader') or 'LEADER' in action_status or is_dry_base)
 
   # Xác định biên độ sàn niêm yết thực tế
   exchange = str(stock.get('exchange', 'HOSE')).upper()
@@ -101,47 +110,56 @@ def _is_sweet_spot_new_buy(stock: dict, is_early_session: bool = False) -> tuple
   atr_pct = max(1.2, min(atr_pct, 6.0))
 
   # 2. Khung biến động giá trong ngày tính ĐỘNG (Change %)
-  min_change = round(max(0.4, 0.15 * atr_pct), 2)
-  if is_early_session:
-    # Sóng sớm đầu phiên: Chỉ mua khi mới chớm bứt phá
-    max_change = round(min(0.60 * atr_pct, 0.30 * limit_pct), 2)
-    max_change = max(1.8, min(max_change, 3.2))
+  # Mở khóa Pullback giá đỏ nhẹ (-2.5%..+0.5%) khi test nền Uptrend cạn cung
+  if is_pullback_tag:
+    if change_pct < -2.5 or change_pct > 0.6:
+      return False, f"Biến động giá Pullback ngoài vùng an toàn ({change_pct:.2f}%)"
   else:
-    # Phiên thường:
-    mult_atr = 0.90 if is_leader else 0.75
-    mult_exchange = 0.45 if is_leader else 0.40
-    max_change = round(min(mult_atr * atr_pct, mult_exchange * limit_pct), 2)
-    max_change = max(2.2, min(max_change, 4.5))
+    min_change = round(max(0.4, 0.15 * atr_pct), 2)
+    if is_early_session:
+      max_change = round(min(0.60 * atr_pct, 0.30 * limit_pct), 2)
+      max_change = max(1.8, min(max_change, 3.5))
+      # Buổi sáng chỉ phát lệnh sớm cho Mũi 1 (đã có nền dòng tiền tổ chức T-1) hoặc Washout Spring
+      if not (is_dry_base or is_washout):
+        return False, f"[{sym}] Chờ sau 13:45 xác nhận hấp thụ hàng T+2 trước khi mua mới"
+    else:
+      mult_atr = 0.90 if is_leader else 0.75
+      mult_exchange = 0.45 if is_leader else 0.40
+      max_change = round(min(mult_atr * atr_pct, mult_exchange * limit_pct), 2)
+      max_change = max(2.2, min(max_change, 4.5))
 
-  if change_pct < min_change:
-    return False, f"Giá chưa chớm sóng ({change_pct:.2f}% < {min_change}%)"
-  if change_pct > max_change:
-    return False, f"Giá đã tăng quá trần mua an toàn ({change_pct:.2f}% > {max_change:.2f}% theo ATR/Sàn)"
+    if change_pct < min_change:
+      return False, f"Giá chưa chớm sóng ({change_pct:.2f}% < {min_change}%)"
+    if change_pct > max_change:
+      return False, f"Giá đã tăng quá trần mua an toàn ({change_pct:.2f}% > {max_change:.2f}% theo ATR/Sàn)"
 
-  # 3. Khoảng cách tới nền hỗ trợ S1 tính ĐỘNG (distToS1)
+  # 3. Khoảng cách tới nền hỗ trợ S1 tính ĐỘNG (distToS1) — miễn cho DRY_BASE_OUTLIER đã có nền vol tổ chức
   dist_mult = 0.45 if is_early_session else (0.70 if is_leader else 0.60)
   max_dist_s1 = round(min(dist_mult * atr_pct, 0.35 * limit_pct), 2)
-  max_dist_s1 = max(1.5, min(max_dist_s1, 3.2))
-  if dist_s1 > max_dist_s1:
+  max_dist_s1 = max(1.5, min(max_dist_s1, 3.5))
+  if (not is_dry_base) and dist_s1 > max_dist_s1:
     return False, f"Giá treo cao cách nền hỗ trợ S1 quá xa ({dist_s1:.1f}% > {max_dist_s1:.1f}% theo ATR)"
 
   # 4. Dư địa tăng tới mục tiêu chốt lời TP1 tính ĐỘNG (tp1Pct)
-  # Dư địa tối thiểu phải bao quát ít nhất 1.1x ATR14 để đủ biên lợi nhuận
-  min_tp1 = round(max(4.0, 1.1 * atr_pct), 2)
+  min_tp1 = round(max(4.0, 1.05 * atr_pct), 2)
   if tp1_pct < min_tp1:
     return False, f"Dư địa tăng tới TP1 quá hẹp ({tp1_pct:.1f}% < {min_tp1:.1f}% theo ATR), rủi ro mua ngay đỉnh cản"
 
-  # 5. Tỷ lệ Net R:R (netRR) - Phải từ 1.4 trở lên
-  if net_rr < 1.4:
-    return False, f"Tỷ lệ Net R:R dưới chuẩn an toàn ({net_rr:.2f} < 1.4)"
+  # 5. Tỷ lệ Net R:R (netRR) - Phải từ 1.5 trở lên
+  if net_rr < 1.5:
+    return False, f"Tỷ lệ Net R:R dưới chuẩn an toàn ({net_rr:.2f} < 1.5)"
 
   # 6. Dòng tiền xác nhận
-  min_vol = 0.85 if is_early_session else 0.95
-  min_buy_ratio = 55.0
-  if vol_run_rate < min_vol:
-    return False, f"Vol Run Rate chưa đủ mạnh ({vol_run_rate:.2f} < {min_vol})"
-  if buy_ratio < min_buy_ratio:
-    return False, f"Lực mua chủ động chưa chiếm ưu thế ({buy_ratio:.1f}% < {min_buy_ratio}%)"
+  if is_pullback_tag:
+    if vol_run_rate > 1.25:
+      return False, f"Pullback nhưng vol bán còn lớn ({vol_run_rate:.2f} > 1.25)"
+  else:
+    min_vol = 0.85 if is_early_session else 0.95
+    min_buy_ratio = 55.0
+    if vol_run_rate < min_vol:
+      return False, f"Vol Run Rate chưa đủ mạnh ({vol_run_rate:.2f} < {min_vol})"
+    if buy_ratio < min_buy_ratio:
+      return False, f"Lực mua chủ động chưa chiếm ưu thế ({buy_ratio:.1f}% < {min_buy_ratio}%)"
 
   # 7. Thanh khoản trung bình - khá (Chống kẹt hàng T+)
   traded_val = float(stock.get('tradedValue') or stock.get('value') or 0.0)
@@ -158,15 +176,14 @@ def _is_sweet_spot_new_buy(stock: dict, is_early_session: bool = False) -> tuple
 
 def _evaluate_telegram_alerts(screener_data):
   """
-  Đánh giá và gửi cảnh báo Telegram theo các khung giờ vàng tối ưu cho TTCK Việt Nam:
-  0. 09:20 - 10:30: Radar sóng sớm chân nền (Mua Mới T0 đón sóng từ chân nền).
-  1. Trong phiên: Đèn Xanh Mua Ngay T0 & Bùng Nổ T0 (Kiểm duyệt Sweet-Spot nghiêm ngặt).
-  2. 11:35 - 12:00: Bản tin trưa tóm tắt kết phiên sáng (1 tin duy nhất, có VN-Index & % chuẩn).
-  3. 14:05 - 14:25: Điểm mua chuẩn Giờ Vàng sau khi hấp thụ T+2.5.
-  4. 14:50 - 15:15: Tổng kết đóng cửa ATC & Xác nhận tín hiệu ngày mai.
+  Đánh giá và gửi cảnh báo Telegram theo phân tầng ưu tiên AlertPriority:
+  - MUST (luôn bắt buộc gửi đúng khung giờ, kể cả khi topOpportunities rỗng / FALLING_KNIFE):
+    + 11:35 - 12:00: DIGEST_MIDDAY (Bản tin trưa kết phiên sáng)
+    + 14:50 - 15:15: DIGEST_ATC (Tổng kết đóng cửa ATC & Xu hướng)
+  - CONDITIONAL (chỉ gửi khi có ứng viên thỏa mãn Sweet-Spot & điều kiện thị trường):
+    + EARLY_BIRD, ACTIONABLE_GREEN_BUY, ACTIONABLE_LEADER_BUY, BREAKOUT_PIVOT, BREAKOUT_T0, GOLDEN_HOUR
   """
-  if not screener_data:
-    return
+  data = screener_data if isinstance(screener_data, dict) else {}
 
   now_vn = time.gmtime(time.time() + 7 * 3600)
   today_str = time.strftime('%Y-%m-%d', now_vn)
@@ -182,10 +199,69 @@ def _evaluate_telegram_alerts(screener_data):
     _ALERT_TRACKER['sent_digests'].clear()
 
   mins = now_vn.tm_hour * 60 + now_vn.tm_min
-  # Sử dụng toàn bộ danh sách quét thỏa mãn để không bỏ lỡ sóng sớm
-  opps = screener_data.get('allOpportunities') or screener_data.get('topOpportunities', [])
-  top_opps = screener_data.get('topOpportunities', opps)
-  regime = screener_data.get('marketRegime', 'TÍCH CỰC')
+  opps = data.get('allOpportunities') or data.get('topOpportunities', [])
+  top_opps = data.get('topOpportunities', opps)
+  regime = data.get('marketRegime', 'DEFENSIVE')
+  market_meta = {
+      'momentumState': data.get('momentumState'),
+      'breadthPct': data.get('breadthPct'),
+      'breadthChange3D': data.get('breadthChange3D'),
+      'marketNotice': data.get('marketNotice'),
+  }
+
+  # ==================== NHÓM MUST: BẢN TIN TRƯA & TỔNG KẾT ATC ====================
+  # Chạy độc lập hoàn toàn với danh sách mã đạt chuẩn (kể cả topOpportunities == [])
+  if 695 <= mins <= 720:
+    midday_type = AlertType.DIGEST_MIDDAY.value
+    midday_key = f'{midday_type}_{today_str}'
+    if 'MIDDAY' not in _ALERT_TRACKER['sent_digests'] and not is_alert_already_sent(midday_key, min_interval_seconds=14400):
+      vni_summary = get_vnindex_summary()
+      msg, btns = format_session_digest(
+          'Bản Tin Trưa - Kết Phiên Sáng',
+          top_opps,
+          regime,
+          vnindex_summary=vni_summary,
+          market_meta=market_meta,
+      )
+      log_meta = {
+          'alert_type': midday_type,
+          'priority': get_alert_priority(midday_type).value,
+          'title': 'Bản Tin Trưa - Kết Phiên Sáng',
+          'stocks': top_opps[:4],
+          'market_regime': regime,
+          'vnindex': vni_summary,
+      }
+      if send_telegram_message(msg, buttons=btns, log_meta=log_meta):
+        record_alert_sent(midday_key, preview='Midday Digest')
+        _ALERT_TRACKER['sent_digests'].add('MIDDAY')
+
+  if 890 <= mins <= 915:
+    atc_type = AlertType.DIGEST_ATC.value
+    atc_key = f'{atc_type}_{today_str}'
+    if 'ATC' not in _ALERT_TRACKER['sent_digests'] and not is_alert_already_sent(atc_key, min_interval_seconds=14400):
+      vni_summary = get_vnindex_summary()
+      msg, btns = format_session_digest(
+          'Tổng Kết Đóng Cửa ATC & Xu Hướng',
+          top_opps,
+          regime,
+          vnindex_summary=vni_summary,
+          market_meta=market_meta,
+      )
+      log_meta = {
+          'alert_type': atc_type,
+          'priority': get_alert_priority(atc_type).value,
+          'title': 'Tổng Kết Đóng Cửa ATC & Xu Hướng',
+          'stocks': top_opps[:4],
+          'market_regime': regime,
+          'vnindex': vni_summary,
+      }
+      if send_telegram_message(msg, buttons=btns, log_meta=log_meta):
+        record_alert_sent(atc_key, preview='ATC Digest')
+        _ALERT_TRACKER['sent_digests'].add('ATC')
+
+  # ==================== NHÓM CONDITIONAL: CHỈ BẮN KHI CÓ ỨNG VIÊN ĐẠT CHUẨN ====================
+  if not opps:
+    return
 
   is_trading_session = (545 <= mins <= 690) or (780 <= mins <= 875)
 
@@ -300,17 +376,7 @@ def _evaluate_telegram_alerts(screener_data):
       if sent_any or candidates:
         record_alert_sent(m1_batch_key, preview='Moc 1 finished')
 
-  # ==================== MỐC 2: 11:35 - 12:00 (BẢN TIN TRƯA KẾT PHIÊN SÁNG) ====================
-  elif 695 <= mins <= 720:
-    midday_key = f'DIGEST_MIDDAY_{today_str}'
-    if 'MIDDAY' not in _ALERT_TRACKER['sent_digests'] and not is_alert_already_sent(midday_key, min_interval_seconds=14400):
-      vni_summary = get_vnindex_summary()
-      msg, btns = format_session_digest('Bản Tin Trưa - Kết Phiên Sáng', top_opps, regime, vnindex_summary=vni_summary)
-      if send_telegram_message(msg, buttons=btns, log_meta={'alert_type': 'DIGEST_MIDDAY', 'title': 'Bản Tin Trưa - Kết Phiên Sáng', 'stocks': top_opps[:4], 'market_regime': regime, 'vnindex': vni_summary}):
-        record_alert_sent(midday_key, preview='Midday Digest')
-        _ALERT_TRACKER['sent_digests'].add('MIDDAY')
-
-  # ==================== MỐC 3: 14:05 - 14:25 (ĐIỂM MUA GIỜ VÀNG CHIỀU) ====================
+  # ==================== MỐC 3: 14:05 - 14:25 (ĐIỂM MUA GIỜ VÀNG CHIỀU - CONDITIONAL) ====================
   elif 845 <= mins <= 865:
     m3_batch_key = f'MOC3_GOLDEN_BATCH_{today_str}'
     if not is_alert_already_sent(m3_batch_key, min_interval_seconds=14400):
@@ -324,32 +390,22 @@ def _evaluate_telegram_alerts(screener_data):
         sym_key = f'MOC3_STOCK_{today_str}_{sym}'
         if not is_alert_already_sent(sym_key, min_interval_seconds=86400):
           msg, btns = format_breakout_alert(stock)
-          if send_telegram_message(msg, buttons=btns, log_meta={'alert_type': 'GOLDEN_HOUR', 'title': f'Điểm Mua Giờ Vàng Chiều: {sym}', 'stocks': [stock]}):
+          if send_telegram_message(msg, buttons=btns, log_meta={'alert_type': AlertType.GOLDEN_HOUR.value, 'priority': AlertPriority.CONDITIONAL.value, 'title': f'Điểm Mua Giờ Vàng Chiều: {sym}', 'stocks': [stock]}):
             record_alert_sent(sym_key, preview=f'Golden Buy {sym}')
             _ALERT_TRACKER['sent_symbols'].add(sym)
             sent_any = True
       if sent_any or candidates:
         record_alert_sent(m3_batch_key, preview='Moc 3 finished')
 
-  # ==================== MỐC 4: 14:50 - 15:15 (TỔNG KẾT ĐÓNG CỬA ATC) ====================
-  elif 890 <= mins <= 915:
-    atc_key = f'DIGEST_ATC_{today_str}'
-    if 'ATC' not in _ALERT_TRACKER['sent_digests'] and not is_alert_already_sent(atc_key, min_interval_seconds=14400):
-      vni_summary = get_vnindex_summary()
-      msg, btns = format_session_digest('Tổng Kết Đóng Cửa ATC & Xu Hướng', top_opps, regime, vnindex_summary=vni_summary)
-      if send_telegram_message(msg, buttons=btns, log_meta={'alert_type': 'DIGEST_ATC', 'title': 'Tổng Kết Đóng Cửa ATC & Xu Hướng', 'stocks': top_opps[:4], 'market_regime': regime, 'vnindex': vni_summary}):
-        record_alert_sent(atc_key, preview='ATC Digest')
-        _ALERT_TRACKER['sent_digests'].add('ATC')
-
 
 def _save_screener_snapshot_to_mongo(data):
-  """Lưu snapshot Top T+ mới nhất lên MongoDB Atlas thông qua ScreenerSnapshot Model."""
+  """Lưu snapshot Top T+ mới nhất lên MongoDB Atlas thông qua ScreenerSnapshot Model (kể cả khi danh sách rỗng hợp lệ)."""
   try:
     from backend.db.portfolio_db import get_mongo_db
     from backend.constants.db import COLL_SCREENER_SNAPSHOTS
     from backend.models.db_models import ScreenerSnapshot
     db = get_mongo_db()
-    if db is not None and data and data.get('topOpportunities'):
+    if db is not None and isinstance(data, dict) and 'topOpportunities' in data:
       snapshot = ScreenerSnapshot(data=data)
       db[COLL_SCREENER_SNAPSHOTS].update_one(
           ScreenerSnapshot.filter_by_key(snapshot.key),
@@ -393,9 +449,23 @@ def scan_supertrend_flip_alerts():
   if not is_market_hours(now_vn):
     return
   today_str = now_vn.strftime('%Y-%m-%d')
+  cur_mins = now_vn.hour * 60 + now_vn.minute
+
+  # Chống Bull-trap 10h sáng: Chỉ phát cảnh báo SUPERTREND_FLIP_BUY sau 13:45 khi hàng T+2 chiều đã về kiểm định cung
+  if cur_mins < 13 * 60 + 45:
+    return
 
   market_board = get_market_board_data() or {}
   if not market_board:
+    return
+
+  from backend.domain.regime import evaluate_market_regime
+  from backend.data_providers.corporate_event_provider import check_gdkhq_dead_zone
+  live_regime = evaluate_market_regime(market_board)
+  regime_code = str((live_regime or {}).get('regime', 'NEUTRAL')).upper()
+  momentum_state = str((live_regime or {}).get('momentumState', 'SELECTIVE')).upper()
+  if regime_code == 'NO_NEW_RISK' or momentum_state == 'FALLING_KNIFE':
+    logger.info("Bỏ qua scan_supertrend_flip_alerts: Regime=%s, Momentum=%s", regime_code, momentum_state)
     return
 
   universe = get_dynamic_liquid_universe(limit=80)
@@ -413,6 +483,14 @@ def scan_supertrend_flip_alerts():
       continue
 
     item = market_board.get(sym, {})
+    # Loại mã không ở trạng thái giao dịch bình thường hoặc nằm trong cửa sổ chết GDKHQ T-3..T-1
+    if str(item.get('tradingStatus') or 'TRADING_ACTIVATED').upper() not in ('TRADING_ACTIVATED', 'ACTIVE', ''):
+      continue
+    if str(item.get('securityStatus') or 'N').upper() not in ('N', 'NORMAL', ''):
+      continue
+    if check_gdkhq_dead_zone(sym).get('isBlocked'):
+      continue
+
     raw_p = item.get('matchedPrice') or item.get('lastPrice') or item.get('refPrice') or 0
     p = float(raw_p)
     if p <= 0:
@@ -423,46 +501,77 @@ def scan_supertrend_flip_alerts():
     if not chart or len(chart.get('c', [])) < 20:
       continue
 
+    # Chống đu đỉnh chữ V: Không báo Flip nếu giá đã kéo thốc > +8.0% trong 4 phiên từ đáy ngắn hạn
+    raw_c = chart.get('c', [])
+    c_scale = 1000 if (raw_c and raw_c[-1] < 1000) else 1
+    if len(raw_c) >= 5:
+      min_4d = min(float(x) for x in raw_c[-5:-1]) * c_scale
+      if min_4d > 0 and ((p - min_4d) / min_4d * 100.0) > 8.0:
+        continue
+
     tech = analyze_technicals_and_scoring(
         chart,
         market_item=item,
         current_price=p,
         fundamental_info={},
         ticker=sym,
-        exchange=item.get('floor', 'HOSE'),
-        regime={'regime': 'NEUTRAL', 'coefficient': 0.75}
+        exchange=item.get('floor', item.get('exchange', 'HOSE')),
+        regime=live_regime,
     )
     st = tech.get('supertrend', {})
     if not st.get('isFlipBuy'):
       continue
 
     # Chỉ phát cảnh báo cho tín hiệu đảo chiều hình thành đúng phiên hôm nay
-    # (chống bắn lại nến cũ của phiên hôm trước khi qua ngày mới hoặc đầu phiên chưa có nến mới)
     signal_date = str(st.get('signalDate') or '').strip()
     if not signal_date or signal_date != today_str:
       continue
 
-    # Kiểm tra điều kiện xác nhận kỹ thuật an toàn:
-    # Giá hiện tại phải đóng/khớp trên MA20 (đúng chuẩn xác nhận lật xanh)
     ma20 = tech.get('ma20', 0)
+    ma50 = tech.get('ma50', 0)
     if ma20 > 0 and p < ma20:
       continue
 
     adx_info = tech.get('adx', {})
-    adx_val = adx_info.get('adx', 20.0) if isinstance(adx_info, dict) else 20.0
+    adx_val = float(adx_info.get('adx', 20.0)) if isinstance(adx_info, dict) else 20.0
+    plus_di = float(adx_info.get('plusDi', 20.0)) if isinstance(adx_info, dict) else 20.0
+    minus_di = float(adx_info.get('minusDi', 20.0)) if isinstance(adx_info, dict) else 20.0
     is_sideway = adx_val < 20.0 or (isinstance(adx_info, dict) and adx_info.get('is_sideway', False))
 
-    vol_ma20 = tech.get('volMa20', 100_000)
-    vol = float(item.get('nmTotalTradedQty') or item.get('totalVolume') or 0)
-    vol_rate = round(vol / vol_ma20, 2) if vol_ma20 > 0 else 1.0
+    # Yêu cầu xu hướng khỏe: không bắt dao rơi kênh dưới (-DI >= +DI dưới MA50)
+    if ma50 > 0 and p < ma50 and minus_di >= plus_di:
+      continue
 
-    buy_vol = float(item.get('totalBuyTradeVolume') or 0)
-    sell_vol = float(item.get('totalSellTradeVolume') or 0)
+    vol_ma20 = float(tech.get('volMa20', 100_000) or 100_000)
+    vol = float(item.get('stockVol') or item.get('nmTotalTradedQty') or item.get('totalVolume') or 0)
+    vol_rate = round(vol / vol_ma20, 2) if vol_ma20 > 0 else 1.0
+    if vol_rate < 1.2:
+      continue
+
+    # Đồng bộ đọc key Entrade (buyVol/sellVol) & SSI cũ
+    buy_vol = float(item.get('buyVol') or item.get('stockBUVol') or item.get('totalBuyTradeVolume') or 0)
+    sell_vol = float(item.get('sellVol') or item.get('stockSDVol') or item.get('totalSellTradeVolume') or 0)
     total_bs = buy_vol + sell_vol
-    buy_ratio = round((buy_vol / total_bs * 100), 1) if total_bs > 0 else 50.0
+    buy_ratio = round((buy_vol / total_bs * 100), 1) if total_bs > 0 else float(tech.get('buyRatio', 50.0))
+    if buy_ratio < 52.0:
+      continue
+
+    # Phải trụ vững trên VWAP phiên
+    vwap = float(item.get('vwap') or 0.0)
+    if vwap > 0 and p < vwap:
+      continue
 
     s1 = tech.get('support', st.get('supportBand', round(p * 0.95, -2)))
     r1 = tech.get('resistance', round(p * 1.08, -2))
+    r2 = tech.get('resistance2', round(p * 1.12, -2))
+    atr = float(tech.get('atr14', p * 0.02) or p * 0.02)
+    stop_loss = round(min(s1 - 0.4 * atr, p - 1.2 * atr), -2)
+    fee_tax = 0.004 * p
+    downside = max(100.0, (p - stop_loss) + fee_tax)
+    net_rr = round(max(0.0, (0.5 * (r1 - p) + 0.5 * (r2 - p)) - fee_tax) / downside, 2)
+    if net_rr < 1.3:
+      continue
+
     trigger_p = st.get('brokenBand', p)
     flip_key = f'SUPERTREND_FLIP_{signal_date}_{sym}'
 
@@ -475,10 +584,16 @@ def scan_supertrend_flip_alerts():
         'trigger_price': trigger_p,
         'support': s1,
         'resistance': r1,
+        'target1': r1,
+        'target2': r2,
+        'stop_loss': stop_loss,
+        'net_rr': net_rr,
+        'entry_zone': f'{s1:,.0f} - {round(p * 1.005, -2):,.0f} đ',
         'adx': adx_val,
         'is_sideway': is_sideway,
         'vol_run_rate': vol_rate,
         'buy_ratio': buy_ratio,
+        'market_regime': regime_code,
         'flip_key': flip_key,
     })
 
@@ -497,26 +612,46 @@ def scan_supertrend_flip_alerts():
       log_meta = {
           'alert_type': 'SUPERTREND_WAIT_SIDEWAY' if flip_data['is_sideway'] else 'SUPERTREND_FLIP_BUY',
           'title': alert_title,
+          'market_regime': flip_data['market_regime'],
           'stocks': [{
               'symbol': sym,
+              'name': flip_data['name'],
               'price': flip_data['price'],
               'change_pct': flip_data['changePct'],
+              'vol_ratio': flip_data['vol_run_rate'],
+              'entry_zone': flip_data['entry_zone'],
               'support': flip_data['support'],
               'resistance': flip_data['resistance'],
+              'target1': flip_data['target1'],
+              'target2': flip_data['target2'],
+              'stop_loss': flip_data['stop_loss'],
+              'net_rr': flip_data['net_rr'],
               'action': 'WAIT_SIDEWAY' if flip_data['is_sideway'] else 'FLIP_BUY',
           }]
       }
       if send_telegram_message(msg, buttons=btns, log_meta=log_meta):
         record_alert_sent(flip_data['flip_key'], preview=f"Flip {sym}")
         logger.info("Đã gửi cảnh báo SuperTrend Flip cho %s", sym)
-      time.sleep(1.2)  # Tuân thủ rate limit 1 msg/s của Telegram
+      time.sleep(1.2)
   else:
-    # Nếu có từ 3 mã trở lên cùng lật một lúc -> Gom vào 1 bản tin tổng hợp duy nhất
     msg, btns = format_supertrend_batch_flip_alert(new_flips)
     log_meta = {
         'alert_type': 'SUPERTREND_FLIP_BATCH',
         'title': f'Phát hiện {len(new_flips)} mã lật dải SuperTrend',
-        'stocks': [{'symbol': f['symbol'], 'price': f['price']} for f in new_flips]
+        'market_regime': regime_code,
+        'stocks': [{
+            'symbol': f['symbol'],
+            'name': f['name'],
+            'price': f['price'],
+            'change_pct': f['changePct'],
+            'vol_ratio': f['vol_run_rate'],
+            'entry_zone': f['entry_zone'],
+            'target1': f['target1'],
+            'target2': f['target2'],
+            'stop_loss': f['stop_loss'],
+            'net_rr': f['net_rr'],
+            'action': 'WAIT_SIDEWAY' if f['is_sideway'] else 'FLIP_BUY',
+        } for f in new_flips]
     }
     batch_key = f'SUPERTREND_BATCH_{today_str}'
     if send_telegram_message(msg, buttons=btns, log_meta=log_meta):
@@ -533,19 +668,19 @@ def _screener_worker_loop():
       in_market = is_market_hours()
       # Quét định lượng Universe Top 45 mã
       data = build_top_tplus_opportunities(max_total=8)
-      if data and data.get('topOpportunities'):
+      if isinstance(data, dict) and 'topOpportunities' in data:
         with _CACHE_LOCK:
           _TOP_TPLUS_CACHE['data'] = data
           _TOP_TPLUS_CACHE['timestamp'] = time.time()
-        
-        # Lưu snapshot lên MongoDB Atlas để Render đồng bộ
+
+        # Luôn lưu snapshot lên MongoDB Atlas để Render đồng bộ (kể cả danh sách rỗng khi phòng thủ)
         _save_screener_snapshot_to_mongo(data)
-        
-        # Đánh giá cảnh báo Telegram theo các mốc giờ vàng
-        try:
-          _evaluate_telegram_alerts(data)
-        except Exception as errAlert:
-          print('Lỗi đánh giá Telegram alert:', errAlert)
+
+      # Đánh giá cảnh báo Telegram: nhóm MUST (Digest Trưa/ATC) luôn chạy độc lập dù topOpportunities rỗng
+      try:
+        _evaluate_telegram_alerts(data)
+      except Exception as errAlert:
+        print('Lỗi đánh giá Telegram alert:', errAlert)
 
       # Chỉ quét cảnh báo đảo chiều lật dải SuperTrend trong giờ giao dịch để tránh bắn lại tín hiệu cũ buổi tối/đêm
       if in_market:
@@ -657,9 +792,9 @@ def handle_top_tplus(force_refresh=False):
           'stocks': opps,
       }
 
-    # Nếu cold-start hoặc RAM trống -> Đọc snapshot MongoDB Atlas
+    # Nếu cold-start hoặc RAM trống -> Đọc snapshot MongoDB Atlas (chấp nhận cả snapshot phòng thủ rỗng hợp lệ)
     mongo_data = _load_screener_snapshot_from_mongo()
-    if mongo_data and mongo_data.get('topOpportunities'):
+    if isinstance(mongo_data, dict) and 'topOpportunities' in mongo_data:
       with _CACHE_LOCK:
         _TOP_TPLUS_CACHE['data'] = mongo_data
         _TOP_TPLUS_CACHE['timestamp'] = now

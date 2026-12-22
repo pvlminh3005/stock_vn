@@ -23,3 +23,13 @@ def fetch_json(url, headers=None, timeout=5):
   req = urllib.request.Request(url, headers=headers or HEADERS)
   with urllib.request.urlopen(req, timeout=timeout) as res:
     return json.loads(res.read().decode('utf-8'))
+
+
+def post_json(url, payload, headers=None, timeout=5):
+  """Thực hiện HTTP POST JSON và parse phản hồi JSON an toàn."""
+  body = json.dumps(payload).encode('utf-8')
+  req_headers = dict(headers or HEADERS)
+  req_headers['Content-Type'] = 'application/json'
+  req = urllib.request.Request(url, data=body, headers=req_headers, method='POST')
+  with urllib.request.urlopen(req, timeout=timeout) as res:
+    return json.loads(res.read().decode('utf-8'))

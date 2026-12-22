@@ -12,9 +12,14 @@ import logging
 from concurrent.futures import ThreadPoolExecutor
 
 from backend.constants.sectors import KNOWN_STOCK_SECTORS
-from backend.constants.urls import build_entrade_chart_url, build_vietcap_group_url, build_vps_index_detail_url
+from backend.constants.urls import (
+    build_entrade_chart_url,
+    build_vietcap_group_url,
+    build_vietcap_price_list_url,
+    build_vps_index_detail_url,
+)
 from backend.data_providers.entrade_provider import fetch_intraday_snapshot
-from backend.utils.network import fetch_json, VIETCAP_TRADING_HEADERS
+from backend.utils.network import fetch_json, post_json, VIETCAP_TRADING_HEADERS
 
 logger = logging.getLogger('market_board_provider')
 
@@ -198,17 +203,96 @@ def get_dynamic_liquid_universe(limit: int = 80, force_refresh: bool = False) ->
   return _VN30_SEED_STOCKS[:limit]
 
 
+def fetch_vietcap_batch_quotes(symbols: list) -> dict:
+  """
+  Lấy batch bảng giá thời gian thực từ Vietcap Trading API (POST /api/price/symbols/getList):
+  - Dòng tiền khối ngoại thật: buyForeignQtty, sellForeignQtty, foreignNet
+  - Giá bình quân gia quyền thực tế (VWAP): vwap (avgMatchPrice)
+  - Trần/Sàn/Tham chiếu chuẩn bước giá Sở GDCK
+  - Trạng thái giao dịch chính thức: tradingStatus, securityStatus
+  - QUAN TRỌNG: accumulatedValue của Vietcap có đơn vị TRIỆU ĐỒNG -> nhân 1,000,000 sang VNĐ!
+  """
+  if not symbols:
+    return {}
+  clean_syms = list(dict.fromkeys([str(s).strip().upper() for s in symbols if s]))
+  if not clean_syms:
+    return {}
+
+  out = {}
+  # Chia batch 100 mã mỗi request để ổn định & nhanh
+  for i in range(0, len(clean_syms), 100):
+    chunk = clean_syms[i:i + 100]
+    try:
+      resp = post_json(
+          build_vietcap_price_list_url(),
+          {'symbols': chunk},
+          headers=VIETCAP_TRADING_HEADERS,
+          timeout=4.5,
+      )
+      if not isinstance(resp, list):
+        continue
+      for row in resp:
+        if not isinstance(row, dict):
+          continue
+        listing = row.get('listingInfo') or {}
+        mp = row.get('matchPrice') or {}
+        sym = str(listing.get('symbol') or '').strip().upper()
+        if not sym:
+          continue
+
+        f_buy = int(mp.get('foreignBuyVolume') or 0)
+        f_sell = int(mp.get('foreignSellVolume') or 0)
+        # Đơn vị của Vietcap accumulatedValue là TRIỆU ĐỒNG -> quy đổi về ĐỒNG (VNĐ)
+        acc_val_million = float(mp.get('accumulatedValue') or mp.get('accumulatedValueG1') or 0.0)
+        acc_val_vnd = acc_val_million * 1_000_000.0
+        acc_vol = int(mp.get('accumulatedVolume') or mp.get('accumulatedVolumeG1') or 0)
+        matched_p = float(mp.get('matchPrice') or 0.0)
+        ref_p = float(listing.get('refPrice') or 0.0)
+        vwap_p = float(mp.get('avgMatchPrice') or 0.0)
+
+        out[sym] = {
+            'stockSymbol': sym,
+            'matchedPrice': matched_p,
+            'refPrice': ref_p,
+            'openPrice': float(mp.get('openPrice') or matched_p or ref_p),
+            'ceiling': float(listing.get('ceiling') or 0.0),
+            'floor': float(listing.get('floor') or 0.0),
+            'highest': float(mp.get('highest') or matched_p or ref_p),
+            'lowest': float(mp.get('lowest') or matched_p or ref_p),
+            'stockVol': acc_vol,
+            'nmTotalTradedValue': acc_val_vnd,
+            'vwap': vwap_p if vwap_p > 0 else matched_p,
+            'buyForeignQtty': f_buy,
+            'sellForeignQtty': f_sell,
+            'foreignNet': f_buy - f_sell,
+            'tradingStatus': str(listing.get('tradingStatus') or 'TRADING_ACTIVATED').upper(),
+            'securityStatus': str(listing.get('securityStatus') or 'N').upper(),
+            'exchange': str(listing.get('board') or 'HSX').upper().replace('HSX', 'HOSE'),
+            'currentRoom': int(mp.get('currentRoom') or 0),
+        }
+    except Exception as e:
+      logger.debug('Lỗi fetch_vietcap_batch_quotes chunk %d: %s', i, e)
+  return out
+
+
 def build_entrade_universe_board(symbols=None, max_workers=15) -> dict:
   """
-  Quét song song toàn bộ các mã Universe bằng Entrade Realtime Intraday API.
-  Không bị chặn IP quốc tế trên Render/AWS/Cloudflare.
-  Mốc from_ts được lấy động từ phiên giao dịch liền trước (VN-Index) thay vì hardcode số ngày tĩnh.
+  Quét song song toàn bộ các mã Universe bằng Entrade Realtime Intraday API,
+  đồng thời làm giàu dữ liệu Khối ngoại, VWAP, Trần/Sàn và Trạng thái giao dịch
+  từ Vietcap Trading Batch API (1 request duy nhất cho cả rổ).
   """
   if not symbols:
     symbols = get_dynamic_liquid_universe(limit=80)
 
   # Lấy mốc phiên giao dịch gần nhất 1 lần duy nhất cho toàn bộ worker pool
   prev_session_ts = get_last_trading_day_timestamp()
+
+  # Gọi song song Vietcap batch quote cùng lúc với Entrade intraday workers
+  vietcap_quotes = {}
+  try:
+    vietcap_quotes = fetch_vietcap_batch_quotes(symbols)
+  except Exception as e:
+    logger.debug('Vietcap batch enrich skipped: %s', e)
 
   board_map = {}
 
@@ -224,6 +308,26 @@ def build_entrade_universe_board(symbols=None, max_workers=15) -> dict:
       for item in results:
         if item and item.get('stockSymbol'):
           sym = item['stockSymbol'].upper()
+          vc = vietcap_quotes.get(sym)
+          if vc:
+            # Làm giàu khối ngoại, VWAP, bước giá trần/sàn & trạng thái giao dịch từ Vietcap
+            item['buyForeignQtty'] = vc['buyForeignQtty']
+            item['sellForeignQtty'] = vc['sellForeignQtty']
+            item['foreignNet'] = vc['foreignNet']
+            if vc.get('vwap', 0) > 0:
+              item['vwap'] = vc['vwap']
+            if vc.get('ceiling', 0) > 0:
+              item['ceiling'] = vc['ceiling']
+            if vc.get('floor', 0) > 0:
+              item['floor'] = vc['floor']
+            if vc.get('refPrice', 0) > 0:
+              item['refPrice'] = vc['refPrice']
+            if vc.get('nmTotalTradedValue', 0) > 0:
+              item['nmTotalTradedValue'] = vc['nmTotalTradedValue']
+            if vc.get('stockVol', 0) > 0 and item.get('stockVol', 0) <= 0:
+              item['stockVol'] = vc['stockVol']
+            item['tradingStatus'] = vc.get('tradingStatus', 'TRADING_ACTIVATED')
+            item['securityStatus'] = vc.get('securityStatus', 'N')
           board_map[sym] = item
   except Exception as e:
     logger.warning('Lỗi quét Entrade universe board: %s', e)

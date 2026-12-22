@@ -694,3 +694,91 @@ class VciHistoryItem:
             latest_period=doc.get(cls.F_LATEST_PERIOD, ''),
             updated_at=parse_db_datetime(doc.get(cls.F_UPDATED_AT)),
         )
+
+
+@dataclass
+class RecommendationOutcome:
+    """Model Hậu kiểm kết quả các tín hiệu đề xuất (chỉ chấm từ phiên T+2 trở đi)."""
+    F_KEY = 'key'
+    F_SYMBOL = 'symbol'
+    F_ALERT_TYPE = 'alert_type'
+    F_SIGNAL_DATE = 'signal_date'
+    F_ENGINE_VERSION = 'engine_version'
+    F_OUTCOME = 'outcome'
+    F_UPDATED_AT = 'updated_at'
+
+    INDEX_KEY = [(F_KEY, 1)]
+    INDEX_SIGNAL_DATE = [(F_SIGNAL_DATE, -1)]
+    INDEX_ENGINE_VERSION = [(F_ENGINE_VERSION, 1)]
+
+    key: str
+    symbol: str
+    alert_type: str = ''
+    signal_date: str = ''
+    engine_version: str = 'v2'   # 'v1_legacy' | 'v2'
+    market_regime: str = ''
+    entry_price: float = 0.0
+    target1: float = 0.0
+    target2: float = 0.0
+    stop_loss: float = 0.0
+    t2_date: str = ''
+    t2_close: float = 0.0
+    t2_return_pct: Optional[float] = None
+    t5_return_pct: Optional[float] = None
+    max_favorable_t2_t5_pct: Optional[float] = None
+    outcome: str = 'PENDING_T2'  # 'PENDING_T2' | 'HIT_TP1' | 'HIT_TP2' | 'HIT_SL' | 'EXPIRED_T5'
+    updated_at: Optional[Any] = None
+
+    def to_doc(self) -> Dict[str, Any]:
+        return {
+            self.F_KEY: self.key,
+            self.F_SYMBOL: self.symbol.strip().upper(),
+            self.F_ALERT_TYPE: self.alert_type.strip().upper(),
+            self.F_SIGNAL_DATE: self.signal_date,
+            self.F_ENGINE_VERSION: self.engine_version,
+            'market_regime': self.market_regime,
+            'entry_price': float(self.entry_price),
+            'target1': float(self.target1),
+            'target2': float(self.target2),
+            'stop_loss': float(self.stop_loss),
+            't2_date': self.t2_date,
+            't2_close': float(self.t2_close),
+            't2_return_pct': self.t2_return_pct,
+            't5_return_pct': self.t5_return_pct,
+            'max_favorable_t2_t5_pct': self.max_favorable_t2_t5_pct,
+            self.F_OUTCOME: self.outcome,
+            self.F_UPDATED_AT: to_mongo_datetime(self.updated_at),
+        }
+
+    def to_dict(self) -> Dict[str, Any]:
+        d = self.to_doc()
+        d[self.F_UPDATED_AT] = to_timestamp_int(self.updated_at)
+        return d
+
+    @classmethod
+    def filter_by_key(cls, key: str) -> Dict[str, Any]:
+        return {cls.F_KEY: key}
+
+    @classmethod
+    def from_doc(cls, doc: Dict[str, Any]) -> 'RecommendationOutcome':
+        if not doc:
+            return cls(key='', symbol='')
+        return cls(
+            key=str(doc.get(cls.F_KEY, '')),
+            symbol=str(doc.get(cls.F_SYMBOL, '')).strip().upper(),
+            alert_type=str(doc.get(cls.F_ALERT_TYPE, '')).strip().upper(),
+            signal_date=str(doc.get(cls.F_SIGNAL_DATE, '')),
+            engine_version=str(doc.get(cls.F_ENGINE_VERSION, 'v1_legacy')),
+            market_regime=str(doc.get('market_regime', '')),
+            entry_price=float(doc.get('entry_price') or 0.0),
+            target1=float(doc.get('target1') or 0.0),
+            target2=float(doc.get('target2') or 0.0),
+            stop_loss=float(doc.get('stop_loss') or 0.0),
+            t2_date=str(doc.get('t2_date', '')),
+            t2_close=float(doc.get('t2_close') or 0.0),
+            t2_return_pct=doc.get('t2_return_pct'),
+            t5_return_pct=doc.get('t5_return_pct'),
+            max_favorable_t2_t5_pct=doc.get('max_favorable_t2_t5_pct'),
+            outcome=str(doc.get(cls.F_OUTCOME, 'PENDING_T2')),
+            updated_at=parse_db_datetime(doc.get(cls.F_UPDATED_AT)),
+        )

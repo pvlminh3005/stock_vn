@@ -178,6 +178,9 @@ def evaluate_market_regime(market_board=None, ssi_board=None):
 
   universe, universe_date = get_breadth_universe(board)
   stale_note = f' (universe ngày {universe_date}, đang cập nhật)' if universe and universe_date != today else ''
+  breadth_pct = None
+  breadth_chg_3d = 0.0
+  breadth_chg_5d = 0.0
   if universe:
     above = 0
     counted = 0
@@ -189,6 +192,25 @@ def evaluate_market_regime(market_board=None, ssi_board=None):
         counted += 1
         above += 1 if price > ma else 0
     pct = round(above / counted * 100, 1) if counted else 0.0
+    breadth_pct = pct
+
+    # Tính động lượng độ rộng (ΔBreadth 3 phiên & 5 phiên) ngay trên dữ liệu RAM
+    def _hist_breadth(offset_back):
+      ab, ct = 0, 0
+      for u in universe:
+        cs = u.get('closes', [])
+        end_i = len(cs) - offset_back
+        if end_i >= 20:
+          ma_h = _sma_at(cs, end_i, 20)
+          if ma_h:
+            ct += 1
+            if cs[end_i - 1] > ma_h:
+              ab += 1
+      return round(ab / ct * 100, 1) if ct else pct
+
+    breadth_chg_3d = round(pct - _hist_breadth(3), 1)
+    breadth_chg_5d = round(pct - _hist_breadth(5), 1)
+
     _add('>= 50% mã trên MA20 (Top 200 ADTV)', pct >= 50.0, f'{above}/{counted} mã ({pct}%) trên MA20{stale_note}')
   else:
     _add('>= 50% mã trên MA20 (Top 200 ADTV)', None, 'Đang tải dữ liệu độ rộng thị trường, chưa đủ dữ liệu')
@@ -238,6 +260,20 @@ def evaluate_market_regime(market_board=None, ssi_board=None):
       regime, coefficient = name, coef
       break
 
+  # Xác định trạng thái động lượng thị trường theo thực chứng TTCK VN (Plan v2):
+  # FALLING_KNIFE | EUPHORIA_PEAK | THRUST_RECOVERY | SELECTIVE | UNKNOWN
+  vni_day_chg_pct = float(live_vni.get('changePercent') or 0.0)
+  if breadth_pct is None:
+    momentum_state = 'SELECTIVE'
+  elif vni_day_chg_pct <= -1.2 or ((breadth_chg_5d <= -6.0 or breadth_chg_3d <= -6.0) and ma20 is not None and last < ma20) or (breadth_pct < 12.0 and breadth_chg_3d <= 0):
+    momentum_state = 'FALLING_KNIFE'
+  elif breadth_pct >= 65.0:
+    momentum_state = 'EUPHORIA_PEAK'
+  elif breadth_pct <= 25.0 and breadth_chg_3d >= 2.0:
+    momentum_state = 'THRUST_RECOVERY'
+  else:
+    momentum_state = 'SELECTIVE'
+
   summary = f"Regime {regime} ({score}/5 điều kiện, hệ số risk budget {coefficient}) theo phiên {dates[-1] if dates else '--'}"
   if missing:
     summary += f"; thiếu dữ liệu: {', '.join(missing)} (tính là không đạt)"
@@ -250,6 +286,11 @@ def evaluate_market_regime(market_board=None, ssi_board=None):
       'asOf': dates[-1] if dates else '',
       'missing': missing,
       'summary': summary,
+      'breadthPct': breadth_pct,
+      'breadthChange3D': breadth_chg_3d,
+      'breadthChange5D': breadth_chg_5d,
+      'vniChangePct': vni_day_chg_pct,
+      'momentumState': momentum_state,
   }
   if not missing and not stale_note:
     _REGIME_CACHE['time'] = now

@@ -157,90 +157,207 @@ def evaluate_single_stock_opportunity(symbol, market_item=None, regime=None, now
     vol_ma20 = tech.get('volMa20', 100_000)
     val_ma20 = (vol_ma20 * p) if p > 0 else 0.0
 
-    # Chốt chặn thanh khoản Trung bình - Khá cho vị thế Lướt sóng T+ (Chống kẹt hàng / Slippage):
-    # Chuẩn 1 (Phổ thông): Vol MA20 >= 300,000 CP/phiên VÀ Val MA20 >= 10 tỷ VNĐ/phiên
-    # Chuẩn 2 (Thị giá cao P >= 60,000 đ): Vol MA20 >= 150,000 CP/phiên VÀ Val MA20 >= 15 tỷ VNĐ/phiên (Dòng tiền lớn)
-    is_liquid_standard = (vol_ma20 >= 300_000 and val_ma20 >= 10_000_000_000)
-    is_liquid_high_price = (p >= 60_000 and vol_ma20 >= 150_000 and val_ma20 >= 15_000_000_000)
+    # Kiểm tra trạng thái giao dịch chính thức từ Sở GDCK (loại mã cảnh báo/kiểm soát/hạn chế/đình chỉ)
+    trading_status = str(item.get('tradingStatus') or 'TRADING_ACTIVATED').upper()
+    security_status = str(item.get('securityStatus') or 'N').upper()
+    if trading_status not in ('TRADING_ACTIVATED', 'ACTIVE', '') or security_status not in ('N', 'NORMAL', ''):
+      return None
+
+    # Kiểm tra cửa sổ chết thanh toán T+2 trước ngày GDKHQ pha loãng (cổ tức CP / quyền mua)
+    from backend.data_providers.corporate_event_provider import check_gdkhq_dead_zone
+    corp_event = check_gdkhq_dead_zone(symbol)
+    if corp_event.get('isBlocked'):
+      return None
+
+    # Chốt chặn thanh khoản Trung bình - Khá cho vị thế Lướt sóng T+ (dùng max(ADTV20, ADTV5) để không loại oan mã thoát nền cạn cung như CMG)
+    raw_v = chart.get('v', []) if chart else []
+    raw_c = chart.get('c', []) if chart else []
+    c_scale = 1000 if (raw_c and raw_c[-1] < 1000) else 1
+    if len(raw_v) >= 5:
+      vol_ma5 = sum(float(x) for x in raw_v[-5:]) / 5.0
+      val_ma5 = (
+          sum(float(v_) * float(c_) * c_scale for v_, c_ in zip(raw_v[-5:], raw_c[-5:])) / 5.0
+          if len(raw_c) >= 5
+          else (vol_ma5 * p)
+      )
+    else:
+      vol_ma5 = float(vol)
+      val_ma5 = float(traded_val)
+
+    prior_vol_ma20 = (
+        sum(float(x) for x in raw_v[-25:-5]) / 20.0
+        if len(raw_v) >= 25
+        else (vol_ma20 if vol_ma20 > 0 else 1.0)
+    )
+    adtv5_over_prior20 = round(vol_ma5 / prior_vol_ma20, 2) if prior_vol_ma20 > 0 else 1.0
+
+    eff_vol_ma = max(vol_ma20, vol_ma5)
+    eff_val_ma = max(val_ma20, val_ma5)
+
+    is_liquid_standard = (eff_vol_ma >= 300_000 and eff_val_ma >= 10_000_000_000)
+    is_liquid_high_price = (p >= 60_000 and eff_vol_ma >= 150_000 and eff_val_ma >= 15_000_000_000)
     if not (is_liquid_standard or is_liquid_high_price):
       return None
 
     vol_run_rate = calculate_volume_run_rate(vol, vol_ma20, now)
     upper_wick = calculate_upper_wick_ratio(high, low, p)
     dist_s1 = round(((p - s1) / s1) * 100.0, 1) if s1 > 0 else 0.0
+    vwap = float(item.get('vwap') or 0.0)
+    if vwap <= 0:
+      vwap = (high + low + p) / 3.0
 
-    # Target sóng và Cắt lỗ cấu trúc
-    target1 = r1 if r1 > p else round(p * 1.05, -2)
-    target_blended = round((0.4 * target1 + 0.6 * r2) if r2 > target1 else target1, -2)
+    # Định lượng độ biến động động ATR14%
+    atr_pct_raw = (atr / p * 100.0) if p > 0 else 2.5
+    atr_pct_raw = max(1.2, min(atr_pct_raw, 6.0))
+
+    # Target cấu trúc R1/R2 thật (bỏ công thức làm đẹp 0.4*R1 + 0.6*R2)
+    target1 = r1 if r1 > p else round(p + 2.0 * atr, -2)
+    target2 = r2 if r2 > target1 else round(target1 + 1.5 * atr, -2)
     stop_loss = round(min(s1 - 0.4 * atr, p - 1.2 * atr), -2)
     if stop_loss >= p:
       stop_loss = round(p - 1.2 * atr, -2)
 
-    downside = max(100.0, (p - stop_loss) + (0.003 * p))
-    upside_blended = max(100.0, (target_blended - p) - (0.003 * p))
-    residual_upside_pct = round(((target_blended - p) / p) * 100, 1) if p > 0 else 0.0
-    net_rr = round(upside_blended / downside, 2)
+    fee_tax = 0.004 * p
+    downside = max(100.0, (p - stop_loss) + fee_tax)
+    upside_tp1 = max(0.0, (target1 - p) - fee_tax)
+    upside_2tranche = max(0.0, (0.5 * (target1 - p) + 0.5 * (target2 - p)) - fee_tax)
+    net_rr_tp1 = round(upside_tp1 / downside, 2)
+    net_rr = round(upside_2tranche / downside, 2)
+    tp1_pct = round(((target1 - p) / p) * 100, 1) if p > 0 else 0.0
+    residual_upside_pct = round((((0.5 * target1 + 0.5 * target2) - p) / p) * 100, 1) if p > 0 else 0.0
 
-    # Chốt chặn rủi ro 1: R/R tối thiểu >= 1.2 và Dư địa sóng >= 3.0%
-    if net_rr < 1.2 or residual_upside_pct < 3.0:
-      return None
-
-    # Chốt chặn rủi ro 2: Nến không bị bán cụt đầu (Upper wick <= 0.45)
-    if upper_wick > 0.45 and pct_change < 4.0:
-      return None
-
-    tp1_pct = round(((target1 - p) / p) * 100, 1)
-
-    # Nhận diện vị thế so với cản R1:
-    # 1. Bứt phá đỉnh (Breakout Pivot): Giá áp sát hoặc chớm vượt R1 (cách R1 < 2.5%), mục tiêu mở rộng lên R2
-    # 2. Chân sóng (Early Base): Giá còn cách R1 >= 2.5%
-    is_at_r1_pivot = bool((r1 > 0 and (r1 - p) / r1 <= 0.025 and r2 > p) or (p >= r1 and r2 > p))
-    active_target = r2 if (is_at_r1_pivot and r2 > p) else target1
+    # Kiểm định vật cản thật R1 (First-Obstacle Clearance):
+    # Thực sự vượt đỉnh R1 khi giá >= R1 * 1.003, trên VWAP, nổ vol >= 1.5x, râu trên <= 0.30
+    is_at_r1_pivot = bool(r1 > 0 and p >= r1 * 1.003 and p >= vwap and vol_run_rate >= 1.5 and upper_wick <= 0.30 and target2 > p)
+    active_target = target2 if is_at_r1_pivot else target1
     active_upside_pct = round(((active_target - p) / p) * 100, 1) if p > 0 else 0.0
+
+    min_clear_tp1_pct = max(4.0, 1.05 * atr_pct_raw)
+    if is_at_r1_pivot:
+      rr_to_r2 = round(max(0.0, (target2 - p) - fee_tax) / downside, 2)
+      if rr_to_r2 < 1.3 or active_upside_pct < min_clear_tp1_pct:
+        return None
+      net_rr = rr_to_r2
+    else:
+      if tp1_pct < min_clear_tp1_pct or net_rr_tp1 < 0.85 or net_rr < 1.5:
+        return None
+
+    # Chốt chặn rủi ro nến bị bán cụt đầu (Upper wick <= 0.40)
+    if upper_wick > 0.40 and pct_change < 4.0:
+      return None
 
     name = item.get('companyNameVi', item.get('clientName', symbol))
     sector = get_stock_sector(symbol, name)
 
-    # ==================== NHÁNH 1: BÙNG NỔ CHÂN SÓNG T0 ====================
+    # Trích xuất đúng key 'rs' từ analyze_technicals_and_scoring (sửa lỗi key cũ 'relativeStrength')
+    rs_obj = tech.get('rs', {}) or {}
+    rs_score = int(rs_obj.get('rsScore', 50))
+    alpha_10d = float(rs_obj.get('stockAlpha10D', 0.0))
+    alpha_1m = float(rs_obj.get('stockAlpha1M', 0.0))
+    ma20 = tech.get('ma20', s1)
+    ma50 = tech.get('ma50', ma20)
+    rsi = float(tech.get('rsi', 50.0))
+    adx_obj = tech.get('adx', {}) or {}
+    adx_val = float(adx_obj.get('adx', 20.0))
+    plus_di = float(adx_obj.get('plusDi', 20.0))
+    minus_di = float(adx_obj.get('minusDi', 20.0))
+
+    # Thông tin động lượng độ rộng thị trường từ regime
+    regime_name = (regime.get('regime') if isinstance(regime, dict) else str(regime or '')).upper()
+    momentum_state = str(regime.get('momentumState', 'SELECTIVE')) if isinstance(regime, dict) else 'SELECTIVE'
+    breadth_pct = regime.get('breadthPct') if isinstance(regime, dict) else None
+    breadth_chg_3d = float(regime.get('breadthChange3D', 0.0)) if isinstance(regime, dict) else 0.0
+    vni_chg_pct = float(regime.get('vniChangePct', 0.0)) if isinstance(regime, dict) else 0.0
+
+    # Tính mức hồi chữ V 4 phiên gần nhất (Anti-V-Bounce Filter)
+    gain_4d_pct = 0.0
+    if len(raw_c) >= 5 and raw_c[-5] > 0:
+      min_4d = min(float(x) for x in raw_c[-5:-1]) * c_scale
+      if min_4d > 0:
+        gain_4d_pct = round(((p - min_4d) / min_4d) * 100.0, 1)
+
+    # ==================== 3 MŨI NHỌN TÍN HIỆU T+2.5 THỰC CHỨNG (PLAN V2) ====================
+    # Mũi 1: Tổ chức gom đột biến thoát nền cạn cung (chuẩn CMG 07-08/12)
+    is_dry_base_outlier = (
+        momentum_state != 'FALLING_KNIFE' and
+        adtv5_over_prior20 >= 2.4 and
+        p >= ma20 and p >= ma50 and
+        plus_di > minus_di and adx_val >= 20.0 and
+        alpha_10d >= 8.0 and
+        0.8 <= pct_change <= 4.0 and
+        p >= vwap and
+        upper_wick <= 0.35
+    )
+
+    # Mũi 2: Đảo chiều chân sóng rũ bỏ toàn sàn (Washout Spring Turn — PF backtest 3.76)
+    is_washout_spring = (
+        breadth_pct is not None and breadth_pct <= 25.0 and
+        breadth_chg_3d >= 2.0 and vni_chg_pct >= -0.2 and
+        rsi <= 42.0 and
+        1.5 <= pct_change <= 5.5 and
+        vol_run_rate >= 1.2 and
+        upper_wick <= 0.35
+    )
+
+    # Mũi 3A: Bùng nổ nền tiếp diễn (chống đuổi V-bounce kéo thốc > +8% 4 phiên)
     is_breakout = False
-    if pct_change >= 0.5 and p >= ema9:
-      # Điều kiện: Mới chuyển xanh hôm nay HOẶC bứt phá từ nền
-      if is_flip_buy or (is_bullish and 0.0 <= dist_s1 <= 4.5 and vol_run_rate >= 0.9):
+    if is_dry_base_outlier or is_washout_spring:
+      is_breakout = True
+    elif pct_change >= 0.5 and p >= ema9 and momentum_state not in ('FALLING_KNIFE', 'EUPHORIA_PEAK'):
+      if is_flip_buy:
+        if gain_4d_pct <= 8.0 and (p >= ma50 or plus_di > minus_di):
+          is_breakout = True
+      elif is_bullish and 0.0 <= dist_s1 <= 4.5 and vol_run_rate >= 0.9 and (p >= ma50 or alpha_10d >= 5.0):
         is_breakout = True
 
-    # ==================== NHÁNH 2: GOM PULLBACK T1-T2 ====================
+    # Mũi 3B: Gom Pullback T1-T2 (ưu tiên giá đỏ nhẹ / test nền MA20 cạn cung)
     is_pullback = False
-    ma20 = tech.get('ma20', s1)
     atr_support = round(high - 1.2 * atr, -2)
-    # Mức giá đảo chiều định lượng P_reversal: max(S1, MA20, High - 1.2*ATR)
     reversal_price = round(max(s1, ma20, atr_support), -2)
     if reversal_price > p:
       reversal_price = round(min(p, s1), -2)
 
-    if not is_breakout and is_bullish:
-      # Giá đỏ nhẹ hoặc giằng co sát nền, vol cạn kiệt
-      if -2.5 <= pct_change <= 0.6 and -1.8 <= dist_s1 <= 3.2 and vol_run_rate <= 1.3:
+    if not is_breakout and is_bullish and momentum_state != 'FALLING_KNIFE':
+      if -2.5 <= pct_change <= 0.6 and -1.8 <= dist_s1 <= 3.2 and vol_run_rate <= 1.2 and (p >= ma50 * 0.98):
         is_pullback = True
 
     if not is_breakout and not is_pullback:
       return None
 
-    # Tính điểm xếp hạng cơ hội (Opportunity Composite Score)
+    # Tính điểm xếp hạng cơ hội (BỎ cộng cứng +20 cho Tứ trụ — ngành sẽ được chấm động ở build_top_tplus_opportunities)
     is_core_sector = bool(sector in CORE_PILLAR_SECTORS)
-    score = (net_rr * 15.0) + (buy_ratio * 0.3) + (vol_run_rate * 8.0) - (abs(dist_s1) * 2.0)
-    if is_breakout:
-      score += 15.0
-    if is_core_sector:
-      score += 20.0  # Ưu tiên nhóm Tứ trụ (Bank, Chứng, Thép, BĐS) thanh khoản cao
+    score = (net_rr * 15.0) + (buy_ratio * 0.25) + (vol_run_rate * 6.0) + (max(-10.0, min(25.0, alpha_10d)) * 0.8) - (abs(dist_s1) * 1.5)
+    if is_dry_base_outlier:
+      score += 22.0
+    elif is_washout_spring:
+      score += 18.0
+    elif is_breakout:
+      score += 10.0
 
-    if is_breakout:
+    if is_dry_base_outlier:
+      tag_type = 'DRY_BASE_OUTLIER'
+      badge = '🔥 DÒNG TIỀN TỔ CHỨC THOÁT NỀN'
+      badge_color = 'emerald'
+      alloc_advice = 'Vị thế Thăm dò: 30-40% vị thế (8-12% NAV) — Gia tăng khi giữ vững trên MA20/VWAP'
+      alloc_pct = 35
+      timing_note = f'ADTV5 gấp {adtv5_over_prior20:.1f}x nền 20P, Alpha 10P {alpha_10d:+.1f}%, +DI {plus_di:.0f} > -DI {minus_di:.0f}.'
+      entry_zone = f'{round(max(s1, vwap * 0.99), -2):,.0f} - {round(p * 1.005, -2):,.0f} đ'
+    elif is_washout_spring:
+      tag_type = 'WASHOUT_SPRING'
+      badge = '🔄 ĐẢO CHIỀU SAU RŨ BỎ'
+      badge_color = 'cyan'
+      alloc_advice = 'Vị thế Thăm dò nhanh T+: 25-35% vị thế (5-8% NAV), chốt lời chủ động khi hồi về MA20/R1'
+      alloc_pct = 30
+      timing_note = f'Độ rộng bật từ vùng rũ bỏ (Δ3P {breadth_chg_3d:+.1f}%), Vol x{vol_run_rate:.1f}, RSI {rsi:.0f}.'
+      entry_zone = f'{s1:,.0f} - {round(p * 1.005, -2):,.0f} đ'
+    elif is_breakout:
       if is_at_r1_pivot:
         tag_type = 'BREAKOUT_PIVOT'
-        badge = '🚀 BỨT PHÁ VƯỢT ĐỈNH (PIVOT R1)'
+        badge = '🚀 VƯỢT ĐỈNH PIVOT R1'
         badge_color = 'indigo'
-        alloc_advice = 'Đua lệnh gia tăng vị thế khi bứt phá dứt khoát mốc cản R1, hướng mục tiêu R2'
+        alloc_advice = 'Xác nhận đã vượt dứt khoát cản R1, hướng mục tiêu R2'
         alloc_pct = 35
-        timing_note = f'Điểm bứt phá Pivot R1 ({r1:,.0f} đ). Vol nổ x{vol_run_rate:.1f} TB20, Mua CĐ {buy_ratio}%. Vượt cản mở toang đà tăng.'
+        timing_note = f'Đã vượt cản R1 ({r1:,.0f} đ), trên VWAP ({vwap:,.0f} đ), Vol nổ x{vol_run_rate:.1f} TB20.'
         entry_zone = f'{r1:,.0f} - {round(r1 * 1.01, -2):,.0f} đ'
       else:
         tag_type = 'BREAKOUT_T0'
@@ -310,38 +427,38 @@ def evaluate_single_stock_opportunity(symbol, market_item=None, regime=None, now
     )
 
     # ==================== MÔ HÌNH HAI TẦNG SÓNG (DUAL-ENGINE SECTOR MODEL) ====================
-    rs_score = tech.get('relativeStrength', {}).get('rsScore', 50)
+    # (rs_score, alpha_10d đã trích xuất chuẩn xác từ tech.get('rs', {}))
 
-    # TẦNG 1: ĐÈN XANH TỨ TRỤ (Bank, Chứng, Thép, BĐS) - An toàn thanh khoản cao
+    # TẦNG 1: ĐÈN XANH (Bank, Chứng, Thép, BĐS hoặc ngành dẫn dắt động)
     max_pillar_change = round(min(0.75 * atr_pct, 0.40 * limit_pct), 2)
     is_pillar_green_buy = (
         is_core_sector and
         not is_overextended and
+        momentum_state not in ('FALLING_KNIFE', 'EUPHORIA_PEAK') and
         round(max(0.4, 0.15 * atr_pct), 2) <= pct_change <= max_pillar_change and
         dist_s1 <= max_breakout_dist_s1 and
         vol_run_rate >= 1.0 and
         buy_ratio >= 55.0 and
         upper_wick <= 0.35 and
         target_upside >= min_tp1_pct and
-        net_rr >= 1.4 and
+        net_rr >= 1.5 and
         not is_market_adverse
     )
 
-    # TẦNG 2: SIÊU CỔ PHIẾU DẪN DẮT TOÀN THỊ TRƯỜNG (Market Leader / Bất kể ngành nào)
-    # Bắt trọn các sóng tăng bứt phá của FPT, FRT, DGC, PVD, HAH, CTR... qua từng quý
+    # TẦNG 2: SIÊU CỔ PHIẾU DẪN DẮT TOÀN THỊ TRƯỜNG (Bắt trọn sóng CMG, FPT, FRT, DGC...)
     max_leader_change = round(min(0.90 * atr_pct, 0.45 * limit_pct), 2)
     is_market_leader = (
         not is_market_adverse and
         not is_overextended and
-        rs_score >= 78 and
+        momentum_state != 'FALLING_KNIFE' and
+        (is_dry_base_outlier or rs_score >= 75 or alpha_10d >= 8.0) and
         round(max(0.5, 0.20 * atr_pct), 2) <= pct_change <= max_leader_change and
-        p >= ema9 and
-        dist_s1 <= round(min(0.70 * atr_pct, 0.35 * limit_pct), 2) and
-        vol_run_rate >= 1.35 and
-        buy_ratio >= 58.0 and
+        p >= ema9 and p >= vwap and
+        vol_run_rate >= 1.25 and
+        buy_ratio >= 55.0 and
         upper_wick <= 0.35 and
         target_upside >= min_tp1_pct and
-        net_rr >= 1.4
+        net_rr >= 1.5
     )
 
     is_actionable_green_buy = (is_pillar_green_buy or is_market_leader) and not is_overextended
@@ -444,10 +561,11 @@ def evaluate_single_stock_opportunity(symbol, market_item=None, regime=None, now
           action_badge_color = 'emerald'
           action_guide = f'Test nền chuẩn trong vùng {entry_zone}, cạn kiệt vol, rủi ro thấp. Gom thăm dò 30-50% size sát vùng {s1:,.0f} đ.'
 
-    # Điều tiết quy mô vị thế theo Market Regime (Thị trường Phòng thủ giảm 50% size):
-    if is_defensive_regime and alloc_pct > 0:
+    # Điều tiết quy mô vị thế theo Market Regime / Euphoria Peak:
+    if (is_defensive_regime or momentum_state == 'EUPHORIA_PEAK') and alloc_pct > 0:
       alloc_pct = max(15, int(alloc_pct * 0.5))
-      alloc_advice = f"{alloc_advice} (Thị trường Phòng thủ: giảm 50% size)"
+      note_tag = "Đỉnh hưng phấn" if momentum_state == 'EUPHORIA_PEAK' else "Thị trường Phòng thủ"
+      alloc_advice = f"{alloc_advice} ({note_tag}: giảm 50% size)"
 
     return {
         'symbol': symbol,
@@ -456,24 +574,35 @@ def evaluate_single_stock_opportunity(symbol, market_item=None, regime=None, now
         'exchange': exchange,
         'price': p,
         'refPrice': ref,
+        'vwap': round(vwap, 0),
         'change': change,
         'changePct': pct_change,
         'volume': vol,
         'tradedValue': traded_val,
         'buyRatio': buy_ratio,
         'volRunRate': vol_run_rate,
+        'adtv5OverPrior20': adtv5_over_prior20,
         'support': s1,
         'resistance': r1,
         'target1': target1,
-        'target2': r2,
+        'target2': target2,
         'pivotLevel': r1 if is_at_r1_pivot else None,
         'targetMain': active_target,
         'mainUpsidePct': active_upside_pct,
         'isBreakoutPivot': is_at_r1_pivot,
+        'isDryBaseOutlier': is_dry_base_outlier,
+        'isWashoutSpring': is_washout_spring,
         'stopLoss': stop_loss,
         'netRR': net_rr,
+        'netRRTP1': net_rr_tp1,
         'residualUpsidePct': residual_upside_pct,
         'distToS1': dist_s1,
+        'alpha10D': alpha_10d,
+        'alpha1M': alpha_1m,
+        'plusDI': plus_di,
+        'minusDI': minus_di,
+        'adx': adx_val,
+        'engineVersion': 'v2',
         'tagType': tag_type,
         'badge': badge,
         'badgeColor': badge_color,
@@ -589,11 +718,33 @@ def build_top_tplus_opportunities(max_total=8):
     return {'updatedAt': get_vn_now().strftime('%H:%M:%S %d/%m/%Y'), 'totalScanned': 0, 'topOpportunities': []}
 
   regime = evaluate_market_regime(market_board)
+  regime_code = regime.get('regime', 'NEUTRAL') if isinstance(regime, dict) else 'NEUTRAL'
+  momentum_state = regime.get('momentumState', 'SELECTIVE') if isinstance(regime, dict) else 'SELECTIVE'
+  breadth_pct = regime.get('breadthPct') if isinstance(regime, dict) else None
+  breadth_chg_3d = float(regime.get('breadthChange3D', 0.0)) if isinstance(regime, dict) else 0.0
+  breadth_chg_5d = float(regime.get('breadthChange5D', 0.0)) if isinstance(regime, dict) else 0.0
+
+  # Cổng bảo vệ toàn sàn: nếu đang rơi dao (FALLING_KNIFE) hoặc NO_NEW_RISK thì không phát đề xuất mua mới
+  if regime_code == 'NO_NEW_RISK' or momentum_state == 'FALLING_KNIFE':
+    return {
+        'updatedAt': get_vn_now().strftime('%H:%M:%S %d/%m/%Y'),
+        'marketRegime': regime_code,
+        'momentumState': momentum_state,
+        'breadthPct': breadth_pct,
+        'breadthChange3D': breadth_chg_3d,
+        'breadthChange5D': breadth_chg_5d,
+        'engineVersion': 'v2',
+        'marketNotice': 'Thị trường đang suy yếu/rơi dao — tạm đóng khuyến nghị mua mới T+ để bảo toàn vốn.',
+        'totalScanned': 0,
+        'countBreakout': 0,
+        'countPullback': 0,
+        'topOpportunities': [],
+        'allOpportunities': [],
+    }
 
   # Chọn lọc Universe Top mã chất lượng từ danh mục đầu ngành có thanh khoản cao động
   from backend.data_providers.market_board_provider import get_dynamic_liquid_universe
   universe_symbols = list(dict.fromkeys(get_dynamic_liquid_universe(limit=80) + list(market_board.keys())))
-  # Luôn ưu tiên quét các mã có giá trị giao dịch cao nhất trước
   board_symbols = [
       sym for sym in universe_symbols
       if sym in market_board and (market_board[sym].get('nmTotalTradedValue') or 0) > 0
@@ -605,6 +756,29 @@ def build_top_tplus_opportunities(max_total=8):
 
   scan_list = board_symbols[:60]
 
+  # Chấm Sức Mạnh Ngành Động ngay trong phiên (% mã xanh trong scan_list theo từng ngành)
+  sector_stats = {}
+  for sym in scan_list:
+    it = market_board.get(sym, {})
+    sec = get_stock_sector(sym, it.get('companyNameVi', ''))
+    pct_c = float(it.get('priceChangePercent') or 0.0)
+    st_rec = sector_stats.setdefault(sec, {'total': 0, 'green': 0, 'sum_pct': 0.0})
+    st_rec['total'] += 1
+    if pct_c > 0:
+      st_rec['green'] += 1
+    st_rec['sum_pct'] += pct_c
+
+  leading_sectors = set()
+  lagging_sectors = set()
+  for sec, st_rec in sector_stats.items():
+    if st_rec['total'] >= 2:
+      green_ratio = st_rec['green'] / st_rec['total']
+      avg_pct = st_rec['sum_pct'] / st_rec['total']
+      if green_ratio >= 0.65 and avg_pct >= 0.5:
+        leading_sectors.add(sec)
+      elif green_ratio <= 0.25 and avg_pct <= -0.5:
+        lagging_sectors.add(sec)
+
   results = []
   with ThreadPoolExecutor(max_workers=10) as executor:
     futures = [
@@ -614,9 +788,19 @@ def build_top_tplus_opportunities(max_total=8):
     for fut in futures:
       res = fut.result()
       if res:
+        sec = res.get('sector', '')
+        if sec in leading_sectors:
+          res['opportunityScore'] = round(res['opportunityScore'] + 12.0, 1)
+          res['sectorStrength'] = 'LEADING'
+        elif sec in lagging_sectors:
+          res['opportunityScore'] = round(res['opportunityScore'] - 10.0, 1)
+          res['sectorStrength'] = 'LAGGING'
+        else:
+          res['sectorStrength'] = 'NEUTRAL'
         results.append(res)
 
-  breakouts = [r for r in results if r['tagType'] in ('BREAKOUT_T0', 'BREAKOUT_PIVOT')]
+  bo_types = ('BREAKOUT_T0', 'BREAKOUT_PIVOT', 'DRY_BASE_OUTLIER', 'WASHOUT_SPRING')
+  breakouts = [r for r in results if r['tagType'] in bo_types]
   pullbacks = [r for r in results if r['tagType'] == 'PULLBACK_T1_T2']
 
   # Nhận diện sóng ngành đồng thuận (Sector Sympathy Play): Leader nổ -> Đàn em đón lõng tại P_reversal
@@ -671,9 +855,14 @@ def build_top_tplus_opportunities(max_total=8):
 
   return {
       'updatedAt': get_vn_now().strftime('%H:%M:%S %d/%m/%Y'),
-      'marketRegime': regime.get('status', 'NEUTRAL') if isinstance(regime, dict) else 'NEUTRAL',
+      'marketRegime': regime_code,
+      'momentumState': momentum_state,
+      'breadthPct': breadth_pct,
+      'breadthChange3D': breadth_chg_3d,
+      'breadthChange5D': breadth_chg_5d,
+      'engineVersion': 'v2',
       'totalScanned': len(scan_list),
-      'countBreakout': len([x for x in final_list if x['tagType'] in ('BREAKOUT_T0', 'BREAKOUT_PIVOT')]),
+      'countBreakout': len([x for x in final_list if x['tagType'] in bo_types]),
       'countPullback': len([x for x in final_list if x['tagType'] == 'PULLBACK_T1_T2']),
       'topOpportunities': final_list,
       'allOpportunities': results,

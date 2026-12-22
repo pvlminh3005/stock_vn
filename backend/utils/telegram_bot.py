@@ -458,16 +458,32 @@ def format_session_digest(
     regime: str,
     public_url: Optional[str] = None,
     vnindex_summary: Optional[dict] = None,
+    market_meta: Optional[dict] = None,
 ) -> Tuple[str, List[Dict[str, str]]]:
   """
   Soạn tin tổng kết phiên (Bản tin trưa 11:35 hoặc Tổng kết ATC 14:50) kèm điểm số VN-Index và % cổ phiếu chính xác.
+  Thuộc hạng mục MUST: luôn gửi đúng khung giờ kể cả khi danh sách cơ hội rỗng (chế độ phòng thủ bảo toàn vốn).
   """
   base_url = get_public_url(public_url)
-  regime_icon = '🟢' if 'BULL' in str(regime).upper() else ('🔴' if 'BEAR' in str(regime).upper() else '🟡')
+  regime_upper = str(regime).upper()
+  meta = market_meta or {}
+  momentum_state = str(meta.get('momentumState') or '').upper()
+  breadth_pct = meta.get('breadthPct')
+  breadth_chg_3d = meta.get('breadthChange3D')
+  market_notice = meta.get('marketNotice') or ''
+
+  is_defensive = (
+      'DEFENSIVE' in regime_upper
+      or 'NO_NEW_RISK' in regime_upper
+      or 'BEAR' in regime_upper
+      or momentum_state == 'FALLING_KNIFE'
+  )
+  regime_icon = '🔴' if is_defensive else ('🟢' if ('RISK_ON' in regime_upper or 'BULL' in regime_upper) else '🟡')
+  momentum_suffix = f" · {momentum_state}" if momentum_state else ""
 
   msg = (
       f"📊 <b>{title.upper()}</b>\n"
-      f"🌐 <b>Xu hướng thị trường:</b> {regime_icon} {regime}\n"
+      f"🌐 <b>Xu hướng thị trường:</b> {regime_icon} {regime}{momentum_suffix}\n"
   )
 
   if vnindex_summary and isinstance(vnindex_summary, dict) and vnindex_summary.get('price', 0) > 0:
@@ -477,11 +493,26 @@ def format_session_digest(
     vni_sign = '+' if vni_chg >= 0 else ''
     msg += f"📈 <b>VN-Index:</b> <b>{vni_p:,.2f}</b> ({vni_sign}{vni_chg:.2f} | {vni_sign}{vni_pct:.2f}%)\n"
 
+  if breadth_pct is not None:
+    b_delta = f" (Δ3P: {float(breadth_chg_3d):+.1f}%)" if breadth_chg_3d is not None else ""
+    msg += f"🧭 <b>Độ rộng (&gt;MA20):</b> <b>{float(breadth_pct):.1f}%</b>{b_delta}\n"
+
   msg += "━━━━━━━━━━━━━━━━━━━━\n"
 
   if not stocks:
-    msg += "<i>Chưa ghi nhận mã đạt chuẩn bùng nổ vượt trội trong khung thời gian này.</i>\n"
-    return msg, [{'text': '🌐 Mở Stock RT Dashboard', 'url': base_url}]
+    if is_defensive:
+      notice_line = f"{market_notice}\n" if market_notice else "Thị trường yếu/suy giảm độ rộng — hệ thống tạm đóng mở mua mới T+ để bảo toàn vốn.\n"
+      msg += (
+          "🛡️ <b>CHẾ ĐỘ PHÒNG THỦ (0 MÃ ĐẠT CHUẨN MUA MỚI)</b>\n"
+          f"<i>{notice_line}</i>"
+          "👉 <i>Ưu tiên quản trị rủi ro danh mục hiện hữu, kiên nhẫn chờ tín hiệu cân bằng.</i>\n"
+      )
+    else:
+      msg += "<i>Chưa ghi nhận mã đạt chuẩn bùng nổ vượt trội trong khung thời gian này.</i>\n"
+    access_pin = os.environ.get('APP_ACCESS_PIN', '').strip()
+    auth_param = f"?auth={access_pin}" if access_pin else ""
+    home_link = f"{base_url}/{auth_param}".rstrip('/') or base_url
+    return msg, [{'text': '🌐 Mở Stock RT Dashboard', 'url': home_link}]
 
   msg += "🔥 <b>TOP CƠ HỘI NỔI BẬT:</b>\n"
   for idx, s in enumerate(stocks[:4], 1):

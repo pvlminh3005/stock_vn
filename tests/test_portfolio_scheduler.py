@@ -227,19 +227,23 @@ class TestPortfolioSchedulerAlerts(unittest.TestCase):
 
   @patch('backend.controllers.screener_controller.get_vn_now')
   @patch('backend.controllers.screener_controller.send_telegram_message')
+  @patch('backend.domain.regime.evaluate_market_regime')
+  @patch('backend.data_providers.corporate_event_provider.check_gdkhq_dead_zone')
   @patch('backend.domain.technicals.analyze_technicals_and_scoring')
   @patch('backend.data_providers.entrade_provider.fetch_chart_data')
   @patch('backend.controllers.screener_controller.get_dynamic_liquid_universe')
   @patch('backend.controllers.screener_controller.get_market_board_data')
   def test_scan_supertrend_flip_alerts_triggers_alert(
-      self, mock_board, mock_univ, mock_chart, mock_tech, mock_send, mock_now
+      self, mock_board, mock_univ, mock_chart, mock_tech, mock_gdkhq, mock_regime, mock_send, mock_now
   ):
-    """Scanner detects SuperTrend flip on a liquid stock during market hours and alerts Telegram."""
+    """Scanner detects SuperTrend flip on a liquid stock after 13:45 T+2 absorption and alerts Telegram."""
     from backend.controllers.screener_controller import scan_supertrend_flip_alerts
     vn_tz = timezone(timedelta(hours=7))
-    # 2026-11-17 (Tuesday) 10:15 VN - trong phiên giao dịch sáng
-    mock_now.return_value = datetime(2026, 11, 17, 10, 15, 0, tzinfo=vn_tz)
+    # 2026-11-17 (Tuesday) 14:05 VN - khung giờ vàng sau khi hấp thụ hàng T+2 chiều
+    mock_now.return_value = datetime(2026, 11, 17, 14, 5, 0, tzinfo=vn_tz)
     mock_send.return_value = True
+    mock_regime.return_value = {'regime': 'NEUTRAL', 'momentumState': 'SELECTIVE', 'coefficient': 0.75}
+    mock_gdkhq.return_value = {'isBlocked': False}
 
     mock_board.return_value = {
         'DBC': {
@@ -247,22 +251,32 @@ class TestPortfolioSchedulerAlerts(unittest.TestCase):
             'priceChangePercent': 3.85,
             'nmTotalTradedValue': 55_000_000_000,
             'totalVolume': 3400000,
+            'stockVol': 3400000,
+            'buyVol': 2100000,
+            'sellVol': 1300000,
+            'vwap': 16050.0,
+            'tradingStatus': 'TRADING_ACTIVATED',
+            'securityStatus': 'N',
         }
     }
     mock_univ.return_value = ['DBC']
     mock_chart.return_value = {'c': [15.5] * 30, 't': [1700000000] * 30}
     mock_tech.return_value = {
         'ma20': 15800.0,
-        'support': 15100.0,
-        'resistance': 16800.0,
+        'ma50': 15600.0,
+        'atr14': 450.0,
+        'support': 15600.0,
+        'resistance': 17200.0,
+        'resistance2': 18400.0,
         'volMa20': 1500000,
-        'adx': {'adx': 16.5, 'is_sideway': True},
+        'buyRatio': 61.8,
+        'adx': {'adx': 16.5, 'plusDi': 22.0, 'minusDi': 18.0, 'is_sideway': True},
         'supertrend': {
             'isFlipBuy': True,
             'isBullish': True,
             'signalDate': '2026-11-17',
             'brokenBand': 16000.0,
-            'supportBand': 15100.0,
+            'supportBand': 15600.0,
         }
     }
 
